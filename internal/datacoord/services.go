@@ -1898,6 +1898,12 @@ func (s *Server) ImportV2(ctx context.Context, in *internalpb.ImportRequestInter
 			"unsupported import task version %d", version))
 		return resp, nil
 	}
+	if version != internalpb.ImportVersion_ImportVersionV3 && importutilv2.IsLanceUnsplit(in.GetFiles(), in.GetOptions()) {
+		resp.Status = merr.Status(merr.WrapErrOperationNotSupportedMsg(
+			"Lance import requires Import V3: set dataCoord.import.enableImportV3 to true, " +
+				"or with auto wait until every node runs 3.0.7 or later"))
+		return resp, nil
+	}
 
 	// Use the incoming JobID if provided (backward compat: old proxy allocates jobID
 	// before sending broadcast RPC, which is forwarded here with the original jobID).
