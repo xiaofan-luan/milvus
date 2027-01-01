@@ -364,7 +364,8 @@ GrowingIndexSet::StageAppender(const FieldMeta& field_meta,
                 analyzer_params.c_str(),
                 elements ? DataType::VARCHAR : field_meta.get_data_type(),
                 segcore_config.get_growing_text_commit_interval_ms(),
-                elements ? index::Domain::Element : index::Domain::Row));
+                elements ? index::Domain::Element : index::Domain::Row,
+                field_meta.analyzer_extra_info()));
     }
 
     if (field_meta.get_data_type() == DataType::GEOMETRY &&

@@ -32,6 +32,8 @@ type CreateCCollectionRequest struct {
 	LoadFieldList []int64
 	// ShareSchema is for immutable QueryView bindings; scope is passed separately.
 	ShareSchema bool
+	// Trusted node-local bindings. The caller holds the FileResource references.
+	AnalyzerExtraInfo string
 }
 
 // CreateCCollection creates a CCollection from a CreateCCollectionRequest.
@@ -88,6 +90,15 @@ func createCCollection(req *CreateCCollectionRequest) (*CCollection, error) {
 	if err := collection.updateSchema(req.Schema, uint64(req.Schema.GetVersion()), schemaBlob); err != nil {
 		collection.Release()
 		return nil, err
+	}
+	if req.AnalyzerExtraInfo != "" {
+		info := C.CString(req.AnalyzerExtraInfo)
+		status = C.SetTextAnalyzerBindings(ptr, info)
+		C.free(unsafe.Pointer(info))
+		if err := ConsumeCStatusIntoError(&status); err != nil {
+			collection.Release()
+			return nil, err
+		}
 	}
 	// Schema initialization can rebuild the native load-field selection. Apply
 	// legacy preload hints afterwards so a nonzero version cannot erase them.
@@ -246,8 +257,10 @@ func UnRefPluginContext(ez *hookutil.EZ) error {
 // pool owns one native handle while any binding exists. Published native layouts
 // retain the Schema itself, so their lifetime does not depend on this registry.
 type sharedSchemaKey struct {
-	collectionID int64
-	version      int32
+	// An unbound QueryNode schema cannot supply a growing writer's resource map.
+	analyzerExtraInfo string
+	collectionID      int64
+	version           int32
 }
 type sharedCollectionSchema struct {
 	collection *CCollection
@@ -260,12 +273,14 @@ var readCollectionSchemas = struct {
 }{entries: make(map[sharedSchemaKey]*sharedCollectionSchema)}
 
 func createSharedSchemaCollection(req *CreateCCollectionRequest) (*CCollection, error) {
-	key := sharedSchemaKey{req.CollectionID, req.Schema.GetVersion()}
+	key := sharedSchemaKey{collectionID: req.CollectionID, version: req.Schema.GetVersion(), analyzerExtraInfo: req.AnalyzerExtraInfo}
 	readCollectionSchemas.Lock()
 	entry := readCollectionSchemas.entries[key]
 	if entry == nil {
 		// Only bindings consume keys. The pool owner holds the parsed schema.
-		owner, err := createCCollection(&CreateCCollectionRequest{CollectionID: req.CollectionID, Schema: req.Schema})
+		owner, err := createCCollection(&CreateCCollectionRequest{
+			CollectionID: req.CollectionID, Schema: req.Schema, AnalyzerExtraInfo: req.AnalyzerExtraInfo,
+		})
 		if err != nil {
 			readCollectionSchemas.Unlock()
 			return nil, err

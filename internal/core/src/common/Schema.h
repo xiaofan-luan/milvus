@@ -418,6 +418,17 @@ class Schema {
         return name_ids_.at(field_name);
     }
 
+    // Bind the node-local resource map before publishing this schema.
+    void
+    SetTextAnalyzerBindings(const char* bindings) {
+        auto info = std::make_shared<const std::string>(bindings);
+        for (auto& [id, field] : fields_) {
+            if (field.enable_match()) {
+                field.set_analyzer_extra_info(info);
+            }
+        }
+    }
+
     const std::unordered_map<FieldId, FieldMeta>&
     get_fields() const {
         return fields_;

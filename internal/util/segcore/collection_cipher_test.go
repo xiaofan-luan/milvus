@@ -195,7 +195,7 @@ func TestCollectionCipherContextWaitsForNativeInitialization(t *testing.T) {
 				require.Zero(t, lookup.Times(), "native rollback must not acquire a plugin-context reference")
 				readCollectionSchemas.Lock()
 				defer readCollectionSchemas.Unlock()
-				require.NotContains(t, readCollectionSchemas.entries, sharedSchemaKey{request.CollectionID, request.Schema.Version})
+				require.NotContains(t, readCollectionSchemas.entries, sharedSchemaKey{collectionID: request.CollectionID, version: request.Schema.Version})
 			})
 		})
 	}
@@ -329,7 +329,7 @@ func TestCollectionCipherBlockedLookupAllowsOtherCollections(t *testing.T) {
 		defer first.collection.Release()
 		readCollectionSchemas.Lock()
 		defer readCollectionSchemas.Unlock()
-		owner := readCollectionSchemas.entries[sharedSchemaKey{id, 1}].collection
+		owner := readCollectionSchemas.entries[sharedSchemaKey{collectionID: id, version: 1}].collection
 		require.Nil(t, owner.releaseCipherContext)
 	})
 }

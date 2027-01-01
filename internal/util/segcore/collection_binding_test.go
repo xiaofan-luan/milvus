@@ -17,7 +17,7 @@ func TestQueryViewCollectionBindingsShareSchemaLifetime(t *testing.T) {
 	req := &CreateCCollectionRequest{CollectionID: 778899, Schema: schema, ShareSchema: true}
 	a, err := CreateCCollection(req)
 	require.NoError(t, err)
-	key := sharedSchemaKey{req.CollectionID, schema.Version}
+	key := sharedSchemaKey{collectionID: req.CollectionID, version: schema.Version}
 	readCollectionSchemas.Lock()
 	owner := readCollectionSchemas.entries[key].collection
 	readCollectionSchemas.Unlock()

@@ -16,6 +16,30 @@ func (r *Runtime) ApplyLiveEvent(ctx context.Context, event walview.VChannelReso
 	if r == nil {
 		return nil
 	}
+	change := r.PendingSchemaChange(event.Message)
+	if change != nil {
+		if err := change.Prepare(ctx); err != nil {
+			return err
+		}
+		defer change.Close()
+	}
+	return r.ApplyPreparedEvent(ctx, event, change)
+}
+
+// PendingSchemaChange skips events already covered by the snapshot.
+func (r *Runtime) PendingSchemaChange(msg message.ImmutableMessage) *WriteSchemaChange {
+	if msg == nil || msg.MessageType() != message.MessageTypeAlterCollection || msg.TimeTick() <= r.growingWatermark.Current() {
+		return nil
+	}
+	altered := message.MustAsImmutableAlterCollectionMessageV2(msg)
+	if !messageutil.IsSchemaChange(altered.Header()) {
+		return nil
+	}
+	return &WriteSchemaChange{schema: altered.MustBody().GetUpdates().GetSchema()}
+}
+
+// ApplyPreparedEvent installs the prepared binding at the ALTER's WAL position.
+func (r *Runtime) ApplyPreparedEvent(ctx context.Context, event walview.VChannelResourceEvent, next *WriteSchemaChange) error {
 	r.eventMu.Lock()
 	defer r.eventMu.Unlock()
 	for r.refresh != nil && r.refresh.err == nil && len(r.refresh.pending) >= 1024 {
@@ -24,16 +48,12 @@ func (r *Runtime) ApplyLiveEvent(ctx context.Context, event walview.VChannelReso
 	if stage := r.refresh; stage != nil && stage.err == nil && stage.includes(event) {
 		stage.pending = append(stage.pending, event)
 	}
-	return r.applyEvent(ctx, event)
-}
-
-func (r *Runtime) applyEvent(ctx context.Context, event walview.VChannelResourceEvent) error {
 	if event.QueryBarrier != nil {
 		r.markTimeTicks(event.QueryBarrier.TimeTick, event.QueryBarrier.TimeTick)
 		return nil
 	}
 	if event.Message != nil {
-		return r.applyMessage(ctx, event.Message)
+		return r.applyMessage(ctx, event.Message, next)
 	}
 	if event.SegmentSealed != nil {
 		r.markSegmentSealed(event.SegmentSealed.SegmentID, event.SegmentSealed.SealedAtDataVersion)
@@ -41,14 +61,28 @@ func (r *Runtime) applyEvent(ctx context.Context, event walview.VChannelResource
 	return nil
 }
 
-func (r *Runtime) applyMessage(ctx context.Context, msg message.ImmutableMessage) error {
+func (r *Runtime) applyMessage(ctx context.Context, msg message.ImmutableMessage, next *WriteSchemaChange) error {
 	if r == nil || msg == nil {
 		return nil
 	}
 	timeTick := msg.TimeTick()
 	applyGrowing := timeTick > r.growingWatermark.Current()
 	applyTransform := messageAdvancesTransformFrontier(msg) && timeTick > r.transformWatermark.Current()
-	if err := r.dispatchMessage(ctx, msg, applyGrowing, applyTransform); err != nil {
+	if next != nil && applyGrowing {
+		if err := r.collection.UpdateSchema(next.schema, timeTick); err != nil {
+			return err
+		}
+		// The shared collection may already be ahead during partition replay.
+		// Each replay still advances its own allocation schema and pins together.
+		r.mu.Lock()
+		old := r.writeResources
+		r.writeSchema, r.writeResources = next.schema, next.resources
+		next.resources = nil
+		r.mu.Unlock()
+		if old != nil {
+			old.Close()
+		}
+	} else if err := r.dispatchMessage(ctx, msg, applyGrowing, applyTransform); err != nil {
 		return err
 	}
 	var transform uint64

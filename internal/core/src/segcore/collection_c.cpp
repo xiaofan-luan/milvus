@@ -38,6 +38,19 @@ NewCollection(const void* schema_proto_blob,
 }
 
 CStatus
+SetTextAnalyzerBindings(CCollection collection,
+                        const char* analyzer_extra_info) {
+    SCOPE_CGO_CALL_METRIC();
+    try {
+        auto schema =
+            static_cast<milvus::segcore::Collection*>(collection)->get_schema();
+        schema->SetTextAnalyzerBindings(analyzer_extra_info);
+        return milvus::SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+CStatus
 NewCollectionWithSharedSchema(CCollection owner, CCollection* output) {
     SCOPE_CGO_CALL_METRIC();
     try {
