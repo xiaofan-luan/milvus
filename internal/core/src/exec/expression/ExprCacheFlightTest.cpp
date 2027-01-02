@@ -317,6 +317,69 @@ TEST_P(ExprCacheFlightTest, RetiredGenerationBypass) {
     EXPECT_FALSE(flights.TryJoin(key));
 }
 
+TEST_P(ExprCacheFlightTest, CandidateAdmissionSurvivesFrequencyDecay) {
+    constexpr int64_t spent_us = 60'000'000;
+    cache_config.mem_min_eval_duration_us = spent_us;
+    cache_config.disk_min_eval_duration_us = spent_us;
+    cache_config.admission_threshold = 3;
+    cache_config.admission_decay_interval = 3;
+    for (bool enabled : {false, true}) {
+        SCOPED_TRACE(enabled);
+        flight_config.enabled = enabled;
+        ASSERT_TRUE(flights.Configure(flight_config));
+        ASSERT_TRUE(manager.SetConfig(cache_config));
+        const auto key = Key().cache_key;
+        auto observe = [&] {
+            return manager.ObserveMiss(
+                key, rows, SegmentType::Sealed, spent_us);
+        };
+        ASSERT_FALSE(observe().admitted);
+        ASSERT_FALSE(observe().admitted);
+        // The third observation admits the result, then halves the count to
+        // one. Rechecking frequency would reject the same evaluation.
+        options.admission = observe();
+        ASSERT_TRUE(options.admission.admitted);
+        auto result = Compute([&] {
+            auto out = Full();
+            out.spent_us = spent_us;
+            return out;
+        });
+        EXPECT_EQ(result.result->count(), rows);
+        EXPECT_EQ(manager.GetEntryCount(), 1);
+    }
+}
+
+TEST_P(ExprCacheFlightTest, RespectPriorAdmissionWhenFallingBackToFullResult) {
+    cache_config.admission_threshold = 2;
+    for (bool enabled : {false, true}) {
+        SCOPED_TRACE(enabled);
+        flight_config.enabled = enabled;
+        ASSERT_TRUE(flights.Configure(flight_config));
+        ASSERT_TRUE(manager.SetConfig(cache_config));
+        const auto key = Key().cache_key;
+        auto observe = [&] {
+            return manager.ObserveMiss(key, rows, SegmentType::Sealed, 0);
+        };
+
+        // Switching to a full result within the first evaluation must not
+        // count a second miss and meet the threshold on its own.
+        options.admission = observe();
+        ASSERT_NE(options.admission.config_epoch, 0);
+        ASSERT_FALSE(options.admission.admitted);
+        EXPECT_EQ(Compute(Full).result->count(), rows);
+        EXPECT_EQ(manager.GetEntryCount(), 0);
+
+        // A later evaluation qualifies, but a reset invalidates its ticket.
+        // Finishing that evaluation must not seed the new epoch either.
+        options.admission = observe();
+        ASSERT_TRUE(options.admission.admitted);
+        manager.Clear();
+        EXPECT_EQ(Compute(Full).result->count(), rows);
+        EXPECT_EQ(manager.GetEntryCount(), 0);
+        EXPECT_FALSE(observe().admitted);
+    }
+}
+
 TEST_P(ExprCacheFlightTest, SevenMissesComputeOnceAndReturnPrivateResults) {
     // Two logical misses must meet frequency admission even though only one
     // compute/Put takes place.

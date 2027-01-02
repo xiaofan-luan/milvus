@@ -66,6 +66,7 @@
 #include "index/StringIndexSort.h"
 #include "index/TextMatchIndex.h"
 #include "knowhere/comp/index_param.h"
+#include "monitor/Monitor.h"
 #include "pb/common.pb.h"
 #include "pb/schema.pb.h"
 #include "pb/segcore.pb.h"
@@ -5342,8 +5343,11 @@ class MatchExprStructText
 
 TEST_P(MatchExprStructText, QuantifiesTextDocumentsOnGrowingAndSealed) {
     const auto previous = EXEC_EVAL_EXPR_BATCH_SIZE.exchange(2);
-    auto restore =
-        folly::makeGuard([&] { EXEC_EVAL_EXPR_BATCH_SIZE.store(previous); });
+    const auto optimized = OPTIMIZE_EXPR_ENABLED.exchange(true);
+    auto restore = folly::makeGuard([&] {
+        EXEC_EVAL_EXPR_BATCH_SIZE.store(previous);
+        OPTIMIZE_EXPR_ENABLED.store(optimized);
+    });
     auto schema = std::make_shared<Schema>();
     const auto pk = schema->AddDebugField("id", DataType::INT64);
     schema->set_primary_field_id(pk);
@@ -5490,6 +5494,64 @@ TEST_P(MatchExprStructText, QuantifiesTextDocumentsOnGrowingAndSealed) {
             idx.get()->Commit();
             idx.get()->Reload();
             segment = std::move(growing);
+        }
+        // All elements of these two rows are wanted. The next batch must not
+        // be included until its own Eval, even without an upstream mask.
+        const auto bytes = handle.Parse(
+            R"(match_any(reviews, phrase_match($[body], "new york")))");
+        auto parsed =
+            CreateRetrievePlanByExpr(schema, bytes.data(), bytes.size());
+        auto filter = std::dynamic_pointer_cast<const plan::FilterBitsNode>(
+            parsed->plan_node_->plannodes_->sources().front());
+        ASSERT_NE(filter, nullptr);
+        exec::QueryContext query_ctx(
+            "element_batches", segment.get(), n, MAX_TIMESTAMP);
+        query_ctx.set_read_snapshot(segment->CaptureReadSnapshot());
+        exec::ExecContext exec_ctx(&query_ctx);
+        const auto& lookups =
+            milvus::monitor::internal_text_match_lookup_docs_total;
+        {
+            exec::ExprSet exprs({filter->filter()}, &exec_ctx);
+            exec::EvalCtx ctx(&exec_ctx);
+            std::vector<VectorPtr> result;
+            for (int wanted : {4, 2, 0}) {
+                const auto before = lookups.Value();
+                exprs.Eval(ctx, result);
+                auto col =
+                    std::dynamic_pointer_cast<ColumnVector>(result.at(0));
+                ASSERT_NE(col, nullptr);
+                EXPECT_EQ(lookups.Value() - before, wanted);
+                ASSERT_EQ(col->size(), wanted ? 2 : 1);
+                TargetBitmapView hits(col->GetRawData(), col->size());
+                EXPECT_FALSE(hits[0]);
+                if (wanted) {
+                    EXPECT_TRUE(hits[1]);
+                }
+            }
+        }
+        // Explicit element offsets can go backwards and repeat. Only the
+        // first batch probes the lists. The next uses the same full snapshot.
+        {
+            auto leaf = filter->filter()->inputs().at(0);
+            exec::ExprSet exprs(
+                {leaf}, &exec_ctx, false, exec::ExprScope::Element);
+            exec::EvalCtx ctx(&exec_ctx);
+            std::vector<VectorPtr> result;
+            const auto before = lookups.Value();
+            exec::OffsetVector batches[] = {{2, 0, 2}, {4, 1, 3}};
+            for (auto& offsets : batches) {
+                ctx.set_offset_input(&offsets);
+                exprs.Eval(ctx, result);
+                auto col =
+                    std::dynamic_pointer_cast<ColumnVector>(result.at(0));
+                ASSERT_NE(col, nullptr);
+                ASSERT_EQ(col->size(), offsets.size());
+                TargetBitmapView hits(col->GetRawData(), col->size());
+                EXPECT_TRUE(hits[0]);
+                EXPECT_FALSE(hits[1]);
+                EXPECT_TRUE(hits[2]);
+                EXPECT_EQ(lookups.Value() - before, 3);
+            }
         }
         const std::vector<std::pair<std::string, std::vector<bool>>> cases{
             {R"(match_any(reviews, $[body] == "new" && $[body] == "york"))",

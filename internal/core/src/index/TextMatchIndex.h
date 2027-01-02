@@ -51,8 +51,8 @@ class TextMatchQuery {
 };
 
 // Row or element coordinates. By default, match the full visible prefix.
-// A length requests every row of [start, start + length). Alternatively,
-// a mask selects slots at start + i, or offsets[i] when provided.
+// A mask selects slots at start + i, or offsets[i] when provided.
+// An all-set mask requests a contiguous batch.
 // Offsets can repeat and arrive in any order. Both views are borrowed.
 struct TextMatchInput {
     int64_t covered;
@@ -60,7 +60,6 @@ struct TextMatchInput {
     int64_t start = 0;
     std::span<const int32_t> offsets{};
     TargetBitmapView mask{};
-    std::optional<size_t> length{};
 };
 
 struct TextMatchResult {

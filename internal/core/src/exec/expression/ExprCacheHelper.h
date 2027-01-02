@@ -106,6 +106,9 @@ class ExprCacheHelper {
         TargetBitmap valid;
         std::optional<BitmapValidity> validity{};
         std::shared_ptr<const TargetBitmap> posting{};
+        // Time this evaluation took before `compute`. It counts for the latency
+        // gate as well.
+        int64_t spent_us{0};
 
         CachedBitmaps
         BorrowColumn() && {
@@ -199,7 +202,13 @@ class ExprCacheHelper {
             }
         }
 
-        const bool cache_can_write = cache_eligible && enable_cache_write;
+        auto ticket = flight_options ? flight_options->admission
+                                     : ExprResCacheManager::AdmissionTicket{};
+        // A rejected observation also counts. A later full evaluation must
+        // not give this same miss another chance at frequency admission.
+        const bool cache_can_write =
+            cache_eligible && enable_cache_write &&
+            (ticket.config_epoch == 0 || ticket.admitted);
         if (!cache_can_write) {
             ComputeResult out = compute();
             if (out.validity) {
@@ -211,14 +220,14 @@ class ExprCacheHelper {
         // Miss: run compute with timing for latency admission.
         auto t0 = std::chrono::steady_clock::now();
         ComputeResult out = compute();
-        auto eval_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        auto eval_us = out.spent_us +
+                       std::chrono::duration_cast<std::chrono::microseconds>(
                            std::chrono::steady_clock::now() - t0)
                            .count();
 
         // Keep cache hits and single-flight publications privately owned.
         // A normal miss only needs to materialize if it passes both gates.
-        ExprResCacheManager::AdmissionTicket ticket;
-        if (out.validity) {
+        if (out.validity && ticket.config_epoch == 0) {
             RunExprCacheBestEffort([&]() {
                 ticket = manager->ObserveMiss(
                     MakeKey(segment, snapshot, expr_signature),
@@ -284,8 +293,10 @@ class ExprCacheHelper {
         using Coordinator = ExprCacheFlightCoordinator;
         auto& coordinator = manager.Flights();
         CheckFlightCancellation(options);
-        ExprResCacheManager::AdmissionTicket ticket;
-        if (enable_cache_write) {
+        auto ticket = enable_cache_write
+                          ? options.admission
+                          : ExprResCacheManager::AdmissionTicket{};
+        if (enable_cache_write && ticket.config_epoch == 0) {
             RunExprCacheBestEffort([&] {
                 ticket =
                     manager.ObserveMiss(key, active_count, SegmentType::Sealed);
@@ -373,6 +384,7 @@ class ExprCacheHelper {
         // Deliberately outside best-effort handling: preserve compute errors.
         auto out = compute();
         const auto eval_us =
+            out.spent_us +
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - start)
                 .count();

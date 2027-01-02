@@ -2258,6 +2258,24 @@ PhyUnaryRangeFilterExpr::DetermineExecPath() {
     }
 }
 
+bool
+PhyUnaryRangeFilterExpr::TextMatchBelongsInCache() {
+    if (text_match_admission_.config_epoch != 0 ||
+        !enable_sub_expr_cache_write_ || !ExprResCacheManager::IsEnabled() ||
+        !HasExprCacheIdentity()) {
+        return false;
+    }
+    RunExprCacheBestEffort([&]() {
+        text_match_admission_ = ExprResCacheManager::Instance().ObserveMiss(
+            MakeExprCacheKey(CacheSignature()),
+            active_count_,
+            segment_->type(),
+            text_match_us_);
+    });
+    // A zero epoch means the latency gate has not counted this evaluation yet.
+    return text_match_admission_.admitted;
+}
+
 VectorPtr
 PhyUnaryRangeFilterExpr::ExecTextMatch(EvalCtx& context) {
     const OffsetVector* offsets = context.get_offset_input();
@@ -2367,13 +2385,22 @@ PhyUnaryRangeFilterExpr::ExecTextMatch(EvalCtx& context) {
         }
         return result;
     };
-    const auto mask = context.get_bitmap_input();
-    const bool filtered = kind != Kind::Fuzzy && OPTIMIZE_EXPR_ENABLED.load() &&
-                          (offsets || !mask.empty());
-    if (filtered && !cached_match_res_ && !text_match_) {
-        if (!mask.empty() &&
-            mask.size() == static_cast<size_t>(real_batch_size) &&
-            mask.none()) {
+    const index::TextMatchInput full{visible, visible};
+    auto mask = context.get_bitmap_input();
+    if (!cached_match_res_ && kind != Kind::Fuzzy &&
+        OPTIMIZE_EXPR_ENABLED.load() &&
+        (elements || offsets || !mask.empty())) {
+        // MATCH_* and element_filter may need every element of just this batch.
+        TargetBitmap all;
+        if (elements && !offsets && mask.empty()) {
+            all = TargetBitmap(real_batch_size, true);
+            mask = all.view();
+        }
+        AssertInfo(
+            mask.empty() || mask.size() == static_cast<size_t>(real_batch_size),
+            "text match mask does not match the input size");
+        const bool first = !text_match_;
+        if (first && !mask.empty() && mask.none()) {
             if (!offsets) {
                 MoveCursor();
             }
@@ -2381,23 +2408,27 @@ PhyUnaryRangeFilterExpr::ExecTextMatch(EvalCtx& context) {
                 TargetBitmap(real_batch_size, false),
                 TargetBitmap(real_batch_size, true));
         }
-        if (!elements && TryCacheGet()) {
+        if (first && !elements && TryCacheGet()) {
             cached_match_res_ = std::move(cached_index_chunk_res_);
         }
-    }
-    if (!cached_match_res_) {
-        const index::TextMatchInput full{visible, visible};
-        if (filtered) {
-            AssertInfo(mask.empty() ||
-                           mask.size() == static_cast<size_t>(real_batch_size),
-                       "text match mask does not match the input size");
-            auto input = full;
-            input.start = position(current_data_global_pos_);
+        // Evaluate only the wanted rows. It is not known how many batches of
+        // offsets will follow, so the second one computes the full result.
+        if (!cached_match_res_ && (first || !offsets)) {
+            auto selection = full;
+            selection.start = position(current_data_global_pos_);
             if (offsets) {
-                input.offsets = *offsets;
+                selection.offsets = *offsets;
             }
-            input.mask = mask;
-            if (auto result = match(input)) {
+            selection.mask = mask;
+            const auto begin = CacheClock::now();
+            auto result = match(selection);
+            text_match_us_ += CacheElapsedUs(begin);
+            if (result) {
+                milvus::monitor::internal_text_match_lookup_docs_total
+                    .Increment(static_cast<double>(
+                        mask.empty() ? real_batch_size : mask.count()));
+            }
+            if (result && (elements || !TextMatchBelongsInCache())) {
                 if (!offsets) {
                     MoveCursor();
                 }
@@ -2405,7 +2436,8 @@ PhyUnaryRangeFilterExpr::ExecTextMatch(EvalCtx& context) {
                                                       std::move(result->valid));
             }
         }
-
+    }
+    if (!cached_match_res_) {
         // Shared cache slots contain segment-row bitmaps. The element bitmap
         // lives on this expression so every batch uses the same pinned result.
         // A growing text reader may also publish at a fixed active row count.
@@ -2415,7 +2447,8 @@ PhyUnaryRangeFilterExpr::ExecTextMatch(EvalCtx& context) {
                 ? segment_
                 : nullptr;
         const ExprCacheFlightOptions flight_options{
-            op_ctx_ ? &op_ctx_->cancellation_token : nullptr};
+            op_ctx_ ? &op_ctx_->cancellation_token : nullptr,
+            text_match_admission_};
         auto cached = exec::ExprCacheHelper::GetOrCompute(
             cache_segment,
             snapshot_,
@@ -2423,7 +2456,9 @@ PhyUnaryRangeFilterExpr::ExecTextMatch(EvalCtx& context) {
             active_count_,
             [&]() -> exec::ExprCacheHelper::ComputeResult {
                 auto result = match(full).value();
-                return {std::move(result.hits), std::move(result.valid)};
+                return {.result = std::move(result.hits),
+                        .valid = std::move(result.valid),
+                        .spent_us = text_match_us_};
             },
             enable_sub_expr_cache_write_,
             &flight_options);

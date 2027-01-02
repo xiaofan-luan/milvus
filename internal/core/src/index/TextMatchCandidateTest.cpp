@@ -20,7 +20,7 @@
 
 namespace milvus {
 
-TEST(TextMatch, CandidateBitmapAndOffsetsKeepSnapshotUntilFullFallback) {
+TEST(TextMatch, CandidateBitmapAndOffsetsKeepSnapshotAcrossDenseMasks) {
     constexpr int32_t count = 512;
     constexpr int32_t visible = count + 1;
     index::TextMatchIndex idx(
@@ -75,10 +75,16 @@ TEST(TextMatch, CandidateBitmapAndOffsetsKeepSnapshotUntilFullFallback) {
 
     TargetBitmap dense(visible, true);
     selected.mask = dense.view();
-    EXPECT_FALSE(idx.Match(phrase, selected).has_value());
+    // A dense selection uses the same searcher, regardless of how many
+    // rows earlier batches have already looked up.
+    auto all = idx.Match(phrase, selected);
+    ASSERT_TRUE(all.has_value());
+    EXPECT_EQ(all->covered, count);
     auto full = idx.Match(phrase, {visible, visible});
     ASSERT_TRUE(full.has_value());
     EXPECT_EQ(full->covered, count);
+    EXPECT_TRUE(all->hits == full->hits);
+    EXPECT_TRUE(all->valid == full->valid);
     EXPECT_EQ(full->hits.count(), count - 2);
     EXPECT_FALSE(full->hits[count]);
     EXPECT_FALSE(full->valid[count]);

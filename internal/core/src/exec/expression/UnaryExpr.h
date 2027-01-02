@@ -1199,6 +1199,10 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
     VectorPtr
     ExecTextMatch(EvalCtx& context);
 
+    // Promote a recurring, expensive candidate evaluation to a full bitmap.
+    bool
+    TextMatchBelongsInCache();
+
     std::optional<VectorPtr>
     ExecNgramMatch(EvalCtx& context);
 
@@ -1242,6 +1246,8 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
         }
     };
     std::unique_ptr<TextMatchState> text_match_;
+    int64_t text_match_us_{0};
+    ExprResCacheManager::AdmissionTicket text_match_admission_{};
 
     // Cached regex objects — constructed once per segment, reused across batches.
     bool regex_cache_inited_{false};

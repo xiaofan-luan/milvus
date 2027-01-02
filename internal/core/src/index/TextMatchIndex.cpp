@@ -18,7 +18,6 @@
 
 #include "index/TextMatchIndex.h"
 #include <algorithm>
-#include "monitor/Monitor.h"
 #include "common/ArrayTextValues.h"
 #include "common/Utils.h"
 #include "common/FieldData.h"
@@ -612,25 +611,11 @@ TextMatchIndex::FuzzyMatchQuery(const std::string& query,
     return bitset;
 }
 
-// Evaluate wanted rows only until they are this fraction of all rows.
-constexpr int64_t kLookupShare = 8;
-// Bound the cost of rewinding posting lists for out-of-order batches.
-constexpr int kMaxOffsetBatches = 64;
-
 struct TextMatchQuery::State {
     std::shared_ptr<TantivyIndexWrapper> reader;
     std::shared_ptr<const TargetBitmap> valid;
     int64_t covered = 0;
     std::optional<milvus::tantivy::TextMatch> match;
-    int64_t lookups{0};
-    int offset_batches{0};
-
-    ~State() {
-        if (lookups > 0) {
-            milvus::monitor::internal_text_match_lookup_docs_total.Increment(
-                static_cast<double>(lookups));
-        }
-    }
 };
 
 TextMatchQuery::TextMatchQuery(TextQueryKind kind,
@@ -643,10 +628,10 @@ TextMatchQuery::~TextMatchQuery() = default;
 
 std::optional<TextMatchResult>
 TextMatchIndex::Match(TextMatchQuery& query, const TextMatchInput& input) {
-    const auto& [requested, visible, start, offsets, mask, length] = input;
+    const auto& [requested, visible, start, offsets, mask] = input;
     AssertInfo(requested >= 0 && requested <= visible,
                "invalid text match range");
-    const bool full = !length && offsets.empty() && mask.empty();
+    const bool full = offsets.empty() && mask.empty();
     if (!full && query.kind == TextQueryKind::Fuzzy) {
         return std::nullopt;
     }
@@ -714,27 +699,12 @@ TextMatchIndex::Match(TextMatchQuery& query, const TextMatchInput& input) {
         return TextMatchResult{std::move(hits), std::move(valid), covered};
     }
 
-    AssertInfo(!length || (mask.empty() && offsets.empty()),
-               "explicit text chunk cannot also select rows");
-    const auto size =
-        length.value_or(offsets.empty() ? mask.size() : offsets.size());
+    const auto size = offsets.empty() ? mask.size() : offsets.size();
     AssertInfo(offsets.empty()
                    ? start >= 0 && start <= visible &&
                          size <= static_cast<size_t>(visible - start)
                    : mask.empty() || mask.size() == size,
                "invalid text match selection");
-    if (size == 0) {
-        return TextMatchResult{TargetBitmap{}, TargetBitmap{}, covered};
-    }
-    const auto candidates =
-        static_cast<int64_t>(mask.empty() ? size : mask.count());
-    // A requested chunk has a fixed output range. Only opportunistic
-    // selections may switch to the full-result cache based on their size.
-    if (!length && (state.lookups + candidates > visible / kLookupShare ||
-                    state.offset_batches == kMaxOffsetBatches)) {
-        return std::nullopt;
-    }
-
     TextMatchResult result{
         TargetBitmap(size, false), TargetBitmap(size, true), covered};
     // Documents from `covered` on are NULL, even if the index holds them.
@@ -749,10 +719,7 @@ TextMatchIndex::Match(TextMatchQuery& query, const TextMatchInput& input) {
         // need to be copied before Tantivy reads them.
         auto wanted = mask;
         TargetBitmap copy;
-        if (length) {
-            result.valid.reset(indexed, size - indexed);
-            wanted = result.valid.view();
-        } else if (indexed < size || mask.offset() != 0) {
+        if (indexed < size || mask.offset() != 0) {
             copy = TargetBitmap(mask);
             copy.reset(indexed, size - indexed);
             wanted = copy.view();
@@ -760,9 +727,7 @@ TextMatchIndex::Match(TextMatchQuery& query, const TextMatchInput& input) {
         if (!state.match->match_into(result.hits, start, wanted)) {
             return std::nullopt;
         }
-        if (length && state.valid) {
-            result.valid.reset();
-        } else if (!length && (indexed < size || state.valid)) {
+        if (indexed < size || state.valid) {
             // Masked slots remain valid, including slots beyond the published prefix.
             result.valid = TargetBitmap(mask);
             result.valid.flip();
@@ -776,7 +741,7 @@ TextMatchIndex::Match(TextMatchQuery& query, const TextMatchInput& input) {
         // Offsets can repeat and arrive in any order. Go through them by
         // document, one block of documents at a time.
         std::vector<uint32_t> slots;
-        slots.reserve(candidates);
+        slots.reserve(size);
         for (size_t i = 0; i < size; ++i) {
             if (!mask.empty() && !mask[i]) {
                 continue;
@@ -821,8 +786,6 @@ TextMatchIndex::Match(TextMatchQuery& query, const TextMatchInput& input) {
             found.reset();
         }
     }
-    state.lookups += candidates;
-    state.offset_batches += !offsets.empty();
     return result;
 }
 

@@ -43,7 +43,11 @@
 #include "common/VectorArray.h"
 #include "common/common_type_c.h"
 #include "common/protobuf_utils.h"
+#include "exec/QueryContext.h"
+#include "exec/expression/EvalCtx.h"
+#include "exec/expression/Expr.h"
 #include "exec/expression/ExprCache.h"
+#include "exec/expression/ExprCacheFlight.h"
 #include "exec/expression/function/FunctionFactory.h"
 #include "expr/ITypeExpr.h"
 #include "filemanager/InputStream.h"
@@ -2981,6 +2985,88 @@ TEST(TextMatch, ExprResCacheGrowingTextBypassesReadAndWrite) {
         EXPECT_EQ(result.count(), N);
         EXPECT_FALSE(mgr.Get(key, stale));
         mgr.Clear();
+    }
+}
+
+TEST(TextMatch, CandidateBatchesAdmitOneCompleteSealedResult) {
+    using exec::ExprResCacheManager;
+    auto& cache = ExprResCacheManager::Instance();
+    constexpr int64_t batch = 8;
+    constexpr int64_t rows = 3 * batch;
+    const auto previous = EXEC_EVAL_EXPR_BATCH_SIZE.exchange(batch);
+    const auto optimized = OPTIMIZE_EXPR_ENABLED.exchange(true);
+    auto restore = folly::makeGuard([&] {
+        EXEC_EVAL_EXPR_BATCH_SIZE.store(previous);
+        OPTIMIZE_EXPR_ENABLED.store(optimized);
+        ExprResCacheManager::SetEnabled(false);
+        cache.Flights().Configure({});
+        cache.Clear();
+        cache.SetConfig(exec::CacheConfig{});
+    });
+    auto schema = GenTestSchema();
+    auto data = DataGen(schema, rows);
+    auto* titles = data.raw_->mutable_fields_data()
+                       ->at(1)
+                       .mutable_scalars()
+                       ->mutable_string_data();
+    for (int64_t i = 0; i < rows; ++i) {
+        titles->set_data(i, i % 2 == 0 ? "red blue" : "green");
+    }
+    auto segment = CreateSealedWithFieldDataLoaded(schema, data);
+    segment->CreateTextIndex(FieldId(101));
+    const auto& lookups =
+        milvus::monitor::internal_text_match_lookup_docs_total;
+    TargetBitmap mask(batch, false);
+    mask.set(0, batch / 2, true);
+    for (auto op : {OpType::TextMatch, OpType::PhraseMatch}) {
+        auto leaf = GetMatchExpr(schema, "red blue", op);
+        for (bool single_flight : {false, true}) {
+            SCOPED_TRACE(single_flight);
+            exec::CacheConfig config;
+            config.mode = exec::CacheMode::Memory;
+            config.mem_min_eval_duration_us = 0;
+            config.admission_threshold = 3;
+            config.admission_decay_interval = 3;
+            ASSERT_TRUE(cache.SetConfig(config));
+            ASSERT_TRUE(cache.Flights().Configure({.enabled = single_flight}));
+            ExprResCacheManager::SetEnabled(true);
+
+            // Three batches count once. On the third evaluation, frequency
+            // decays immediately after admission. Rechecking would reject it.
+            for (int run = 1; run <= 4; ++run) {
+                SCOPED_TRACE(run);
+                exec::QueryContext ctx(
+                    "candidate", segment.get(), rows, MAX_TIMESTAMP);
+                ctx.set_read_snapshot(segment->CaptureReadSnapshot());
+                exec::ExecContext exec_ctx(&ctx);
+                exec::ExprSet exprs({leaf->filter()}, &exec_ctx);
+                exec::EvalCtx eval(&exec_ctx);
+                eval.set_bitmap_input(mask.view());
+                std::vector<VectorPtr> result;
+                for (int i = 0; i < 3; ++i) {
+                    const auto before = lookups.Value();
+                    exprs.Eval(eval, result);
+                    auto col =
+                        std::dynamic_pointer_cast<ColumnVector>(result.at(0));
+                    ASSERT_NE(col, nullptr);
+                    ASSERT_EQ(col->size(), batch);
+                    TargetBitmapView hits(col->GetRawData(), batch);
+                    const bool selected = run < 3 || (run == 3 && i == 0);
+                    EXPECT_EQ(lookups.Value() - before,
+                              selected ? batch / 2 : 0);
+                    EXPECT_TRUE(hits[0]);
+                    EXPECT_FALSE(hits[1]);
+                }
+                EXPECT_EQ(cache.GetEntryCount(), run < 3 ? 0 : 1);
+            }
+            // The cache must also contain matches outside the selection.
+            const auto all =
+                ExecuteQueryExpr(leaf, segment.get(), rows, MAX_TIMESTAMP);
+            ASSERT_EQ(all.size(), rows);
+            for (int64_t i = 0; i < rows; ++i) {
+                EXPECT_EQ(bool(all[i]), i % 2 == 0);
+            }
+        }
     }
 }
 
