@@ -23,8 +23,7 @@ import (
 type l0WriteBuffer struct {
 	*writeBufferBase
 
-	l0Segments  map[int64]int64 // partitionID => l0 segment ID
-	l0partition map[int64]int64 // l0 segment id => partition id
+	l0Segments map[int64]int64 // partitionID => ID of the last l0 segment, usable as long as its buffer exists
 
 	syncMgr     syncmgr.SyncManager
 	idAllocator allocator.Interface
@@ -40,7 +39,6 @@ func NewL0WriteBuffer(channel string, metacache metacache.MetaCache, syncMgr syn
 	}
 	return &l0WriteBuffer{
 		l0Segments:      make(map[int64]int64),
-		l0partition:     make(map[int64]int64),
 		writeBufferBase: base,
 		syncMgr:         syncMgr,
 		idAllocator:     option.idAllocator,
@@ -49,16 +47,18 @@ func NewL0WriteBuffer(channel string, metacache metacache.MetaCache, syncMgr syn
 
 func (wb *l0WriteBuffer) dispatchDeleteMsgsWithoutFilter(deleteMsgs []*msgstream.DeleteMsg, startPos, endPos *msgpb.MsgPosition) {
 	for _, msg := range deleteMsgs {
-		l0SegmentID := wb.getL0SegmentID(msg.GetPartitionID(), startPos)
 		pks := storage.ParseIDs2PrimaryKeys(msg.GetPrimaryKeys())
 		pkTss := msg.GetTimestamps()
 		if len(pks) > 0 {
+			l0SegmentID := wb.getL0SegmentID(msg.GetPartitionID(), startPos)
 			wb.bufferDelete(l0SegmentID, pks, pkTss, startPos, endPos)
 		}
 	}
 }
 
 func (wb *l0WriteBuffer) BufferData(insertData []*InsertData, deleteMsgs []*msgstream.DeleteMsg, startPos, endPos *msgpb.MsgPosition, schemaVersion int32) error {
+	wb.submitMut.Lock()
+	defer wb.submitMut.Unlock()
 	wb.mut.Lock()
 
 	for _, inData := range insertData {
@@ -89,15 +89,7 @@ func (wb *l0WriteBuffer) BufferData(insertData []*InsertData, deleteMsgs []*msgs
 	wb.checkpoint = endPos
 	wb.updateProcessedTsLocked(endPos.GetTimestamp())
 
-	segmentsSync := wb.triggerSync()
-	for _, segment := range segmentsSync {
-		partition, ok := wb.l0partition[segment]
-		if ok {
-			delete(wb.l0partition, segment)
-			delete(wb.l0Segments, partition)
-		}
-	}
-	syncTasks := wb.getSyncTasksLocked(context.Background(), segmentsSync)
+	syncTasks := wb.getSyncTasksLocked(context.Background(), wb.triggerSync())
 	wb.mut.Unlock()
 
 	if len(syncTasks) > 0 {
@@ -132,8 +124,9 @@ func (wb *l0WriteBuffer) bufferInsert(inData *InsertData, startPos, endPos *msgp
 
 func (wb *l0WriteBuffer) getL0SegmentID(partitionID int64, startPos *msgpb.MsgPosition) int64 {
 	log := wb.logger
-	segmentID, ok := wb.l0Segments[partitionID]
-	if !ok {
+	segmentID := wb.l0Segments[partitionID]
+	// Taking the buffer flushes the whole l0 segment, so later deletes need a new one.
+	if _, ok := wb.buffers[segmentID]; !ok {
 		err := retry.Do(context.Background(), func() error {
 			var err error
 			segmentID, err = wb.idAllocator.AllocOne()
@@ -144,7 +137,6 @@ func (wb *l0WriteBuffer) getL0SegmentID(partitionID int64, startPos *msgpb.MsgPo
 			panic(err)
 		}
 		wb.l0Segments[partitionID] = segmentID
-		wb.l0partition[segmentID] = partitionID
 		wb.metaCache.AddSegment(&datapb.SegmentInfo{
 			ID:            segmentID,
 			PartitionID:   partitionID,

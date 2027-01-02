@@ -263,8 +263,14 @@ type writeBufferBase struct {
 	estSizePerRecord int
 	metaCache        metacache.MetaCache
 
-	mut     sync.RWMutex
-	buffers map[int64]*segmentBuffer // segmentID => segmentBuffer
+	// submitMut is held from taking data out of the buffers until the sync manager has queued it, so that the tasks of a
+	// segment are queued in the order in which their data arrived. A later task that gets ahead marks the earlier data as
+	// saved, and the final flush also removes the segment.
+	// Lock it before mut. mut is released before submitting, because submitting blocks while the queue is full and
+	// readers must not wait for that. Sync callbacks must not take submitMut: they still occupy a slot in that queue.
+	submitMut sync.Mutex
+	mut       sync.RWMutex
+	buffers   map[int64]*segmentBuffer // segmentID => segmentBuffer
 
 	syncPolicies   []SyncPolicy
 	syncCheckpoint *checkpointCandidates
@@ -539,11 +545,13 @@ func (wb *writeBufferBase) MemorySize() int64 {
 func (wb *writeBufferBase) EvictBuffer(policies ...SyncPolicy) {
 	logger := wb.logger
 
+	wb.submitMut.Lock()
 	wb.mut.Lock()
 
 	// need valid checkpoint before triggering syncing
 	if wb.checkpoint == nil {
 		wb.mut.Unlock()
+		wb.submitMut.Unlock()
 		logger.Warn(context.TODO(), "evict buffer before buffering data")
 		return
 	}
@@ -558,11 +566,10 @@ func (wb *writeBufferBase) EvictBuffer(policies ...SyncPolicy) {
 
 	wb.mut.Unlock()
 
-	if len(syncTasks) > 0 {
-		futures := wb.submitSyncTasks(context.Background(), syncTasks)
-		if len(futures) > 0 {
-			conc.AwaitAll(futures...)
-		}
+	futures := wb.submitSyncTasks(context.Background(), syncTasks)
+	wb.submitMut.Unlock()
+	if len(futures) > 0 {
+		conc.AwaitAll(futures...)
 	}
 }
 

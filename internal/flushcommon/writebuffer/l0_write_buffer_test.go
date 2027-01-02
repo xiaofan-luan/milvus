@@ -380,6 +380,96 @@ func (s *L0WriteBufferSuite) TestBufferData() {
 	})
 }
 
+// EvictBuffer takes rows out of a segment before it is sealed. The final flush removes the segment from the meta cache,
+// and rows that are synced after that are dropped. So the evicted rows have to be submitted first.
+func (s *L0WriteBufferSuite) TestFinalFlushFollowsEvictedRows() {
+	const segmentID = int64(1000)
+	mc := s.newTextRealMetaCache(s.collSchema)
+	opt := defaultWBOption(mc)
+	opt.idAllocator = s.allocator
+	wb, err := NewL0WriteBuffer(s.channelName, mc, s.syncMgr, opt)
+	s.Require().NoError(err)
+
+	_, msg := s.composeInsertMsg(segmentID, 10, 128, schemapb.DataType_Int64)
+	insertData, err := PrepareInsert(s.collSchema, s.pkSchema, []*msgstream.InsertMsg{msg})
+	s.Require().NoError(err)
+	s.Require().NoError(wb.BufferData(insertData, nil, &msgpb.MsgPosition{Timestamp: 100}, &msgpb.MsgPosition{Timestamp: 200}, 1))
+
+	evicting, slotFree, finalSubmitted := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	s.syncMgr.EXPECT().SyncData(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+		func(_ context.Context, task syncmgr.Task, _ ...func(error) error) (*conc.Future[struct{}], error) {
+			if task.IsFlush() {
+				close(finalSubmitted)
+			} else {
+				close(evicting)
+				<-slotFree // the sync manager is full
+			}
+			return conc.Go(func() (struct{}, error) { return struct{}{}, nil }), nil
+		}).Twice()
+
+	evicted := make(chan struct{})
+	go func() {
+		defer close(evicted)
+		wb.EvictBuffer(GetOldestBufferPolicy(1))
+	}()
+	<-evicting
+
+	flushed := make(chan error, 1)
+	go func() {
+		if err := wb.SealSegments(context.Background(), []int64{segmentID}); err != nil {
+			flushed <- err
+			return
+		}
+		flushed <- wb.BufferData(nil, nil, &msgpb.MsgPosition{Timestamp: 300}, &msgpb.MsgPosition{Timestamp: 400}, 1)
+	}()
+	select {
+	case <-finalSubmitted:
+		s.Fail("the final flush was submitted before the evicted rows")
+	case <-time.After(100 * time.Millisecond):
+	}
+	// Readers, such as CheckReleaseManualFlushNeed when a collection is released, must not wait for a free slot.
+	s.Eventually(func() bool { return wb.MemorySize() == 0 }, 3*time.Second, time.Millisecond)
+
+	close(slotFree)
+	<-evicted
+	s.NoError(<-flushed)
+}
+
+// A level zero segment is flushed as a whole once its buffer is taken, also when EvictBuffer takes it. Deletes that come
+// later need a new segment. In the old one they are dropped, or stay in the buffer and hold back the checkpoint.
+func (s *L0WriteBufferSuite) TestDeletesAfterEvictUseNewSegment() {
+	for _, finished := range []bool{true, false} {
+		s.Run(fmt.Sprintf("first_sync_finished_%v", finished), func() {
+			syncMgr := syncmgr.NewMockSyncManager(s.T())
+			mc := s.newTextRealMetaCache(s.collSchema)
+			opt := defaultWBOption(mc)
+			opt.idAllocator = allocator.NewLocalAllocator(1, 100)
+			wb, err := NewL0WriteBuffer(s.channelName, mc, syncMgr, opt)
+			s.Require().NoError(err)
+
+			var synced []int64
+			syncMgr.EXPECT().SyncData(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+				func(_ context.Context, task syncmgr.Task, callbacks ...func(error) error) (*conc.Future[struct{}], error) {
+					synced = append(synced, task.SegmentID())
+					if finished {
+						for _, callback := range callbacks {
+							s.NoError(callback(nil))
+						}
+					}
+					return conc.Go(func() (struct{}, error) { return struct{}{}, nil }), nil
+				})
+			for pk := int64(1); pk <= 2; pk++ {
+				msg := s.composeDeleteMsg([]storage.PrimaryKey{storage.NewInt64PrimaryKey(pk)})
+				s.Require().NoError(wb.BufferData(nil, []*msgstream.DeleteMsg{msg}, &msgpb.MsgPosition{Timestamp: 100}, &msgpb.MsgPosition{Timestamp: 200}, 1))
+				wb.EvictBuffer(GetOldestBufferPolicy(1))
+			}
+
+			s.Equal([]int64{1, 2}, synced)
+			s.Zero(wb.MemorySize())
+		})
+	}
+}
+
 func (s *L0WriteBufferSuite) TestBufferDataGrowingSourceMode() {
 	paramtable.Get().Save(paramtable.Get().CommonCfg.UseLoonFFI.Key, "true")
 	paramtable.Get().Save(paramtable.Get().CommonCfg.EnableGrowingSourceFlush.Key, "true")
