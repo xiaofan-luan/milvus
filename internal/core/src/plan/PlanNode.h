@@ -206,16 +206,27 @@ class ElementFilterBitsNode : public PlanNode {
 
 class ProjectNode : public PlanNode {
  public:
+    // Which of the visible rows that share a primary key are read.
+    enum class DuplicateKeys {
+        // Only the latest one, for queries that return entities.
+        KeepLatest,
+        // Every one, for aggregations. count(*) counts all visible rows, and
+        // the other aggregates of the same query must see the same rows.
+        KeepAll,
+    };
+
     ProjectNode(const PlanNodeId& id,
                 std::vector<FieldId>&& field_ids,
                 std::vector<std::string>&& field_names,
                 std::vector<milvus::DataType>&& field_types,
-                std::vector<PlanNodePtr> sources = std::vector<PlanNodePtr>{})
+                std::vector<PlanNodePtr> sources = std::vector<PlanNodePtr>{},
+                DuplicateKeys duplicate_keys = DuplicateKeys::KeepLatest)
         : PlanNode(id),
           sources_(std::move(sources)),
           field_ids_(std::move(field_ids)),
           output_type_(std::make_shared<RowType>(std::move(field_names),
-                                                 std::move(field_types))) {
+                                                 std::move(field_types))),
+          duplicate_keys_(duplicate_keys) {
     }
 
     const std::vector<PlanNodePtr>&
@@ -244,10 +255,16 @@ class ProjectNode : public PlanNode {
         return field_ids_;
     }
 
+    DuplicateKeys
+    GetDuplicateKeys() const {
+        return duplicate_keys_;
+    }
+
  private:
     const std::vector<PlanNodePtr> sources_;
     const std::vector<FieldId> field_ids_;
     const RowTypePtr output_type_;
+    const DuplicateKeys duplicate_keys_;
 };
 
 class MvccNode : public PlanNode {

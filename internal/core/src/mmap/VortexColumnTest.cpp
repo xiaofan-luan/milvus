@@ -43,6 +43,7 @@
 #include "common/Geometry.h"
 #include "common/OpContext.h"
 #include "common/StructElementOffsets.h"
+#include "exec/operator/SelectedRowsReader.h"
 #include "gtest/gtest.h"
 #include "mmap/ChunkedColumnFilter.h"
 #include "mmap/SparseVortexFileSystem.h"
@@ -4623,6 +4624,105 @@ TEST(VortexColumnTest, NullableAllScalarTypesScanCorrectness) {
     }
 
     std::filesystem::remove_all(dir);
+}
+
+// Projection reads the selected rows of every scalar type in blocks. Ranges
+// that start or end inside a block must return the same values as a Take.
+TEST(VortexColumnTest, SelectedRowsReaderMatchesTake) {
+    auto properties =
+        std::make_shared<milvus_storage::api::Properties>(MakeProperties());
+    const auto dir =
+        std::filesystem::temp_directory_path() /
+        ("milvus_vortex_selected_rows_" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    auto cleanup = folly::makeGuard([&] { std::filesystem::remove_all(dir); });
+    const auto file_info = WriteNullableVortexFile(
+        (dir / "nullable.vx").string(), MakeNullableSchema(), *properties);
+
+    const auto check = [&]<typename T>(VortexColumn& column, DataType type) {
+        using Stored = std::
+            conditional_t<std::is_same_v<T, std::string>, std::string_view, T>;
+        for (const int step : {1, 3, 7}) {
+            TargetBitmap selected(kNullableRows, false);
+            for (int64_t row = 0; row < kNullableRows; row += step) {
+                selected.set(row);
+            }
+            exec::SelectedRowsReader reader(&column, type, nullptr);
+            for (int64_t begin = 0; begin < kNullableRows; begin += 5) {
+                const auto end = std::min<int64_t>(begin + 5, kNullableRows);
+                std::vector<int64_t> rows;
+                for (auto row = begin; row < end; ++row) {
+                    if (selected[row]) {
+                        rows.push_back(row);
+                    }
+                }
+                if (rows.empty()) {
+                    continue;
+                }
+                const auto actual =
+                    reader.Read(selected.view(), begin, end, rows.size());
+                const auto take = column.Take(
+                    nullptr,
+                    TakeOptions{OffsetView::From(rows.data(), rows.size()),
+                                TargetTypeOf<Stored>()});
+                const auto expected = take->Access<Stored>();
+                ASSERT_EQ(actual->size(), rows.size());
+                size_t nulls = 0;
+                for (size_t i = 0; i < rows.size(); ++i) {
+                    SCOPED_TRACE(rows[i]);
+                    ASSERT_EQ(actual->ValidAt(i), ExpectedValid(rows[i]));
+                    nulls += !actual->ValidAt(i);
+                    if (actual->ValidAt(i)) {
+                        EXPECT_EQ(actual->ValueAt<T>(i), T(*expected[i].value));
+                    }
+                }
+                EXPECT_EQ(actual->nullCount(), nulls);
+            }
+        }
+    };
+
+    const auto types = NullableLocalVortexTypes();
+    int checked = 0;
+    for (size_t i = 0; i < types.size(); ++i) {
+        const auto type = types[i];
+        if (!exec::SelectedRowsReader::Supports(type)) {
+            continue;
+        }
+        SCOPED_TRACE(static_cast<int>(type));
+        auto column = MakeNullableColumn(
+            type,
+            FieldId(kNullableFieldIdBase + static_cast<int64_t>(i)),
+            file_info,
+            properties);
+        switch (type) {
+            case DataType::BOOL:
+                check.operator()<bool>(column, type);
+                break;
+            case DataType::INT8:
+                check.operator()<int8_t>(column, type);
+                break;
+            case DataType::INT16:
+                check.operator()<int16_t>(column, type);
+                break;
+            case DataType::INT32:
+                check.operator()<int32_t>(column, type);
+                break;
+            case DataType::INT64:
+            case DataType::TIMESTAMPTZ:
+                check.operator()<int64_t>(column, type);
+                break;
+            case DataType::FLOAT:
+                check.operator()<float>(column, type);
+                break;
+            case DataType::DOUBLE:
+                check.operator()<double>(column, type);
+                break;
+            default:
+                check.operator()<std::string>(column, type);
+        }
+        ++checked;
+    }
+    EXPECT_EQ(checked, 10);
 }
 
 TEST(VortexColumnTest, EncryptedReadWithKeyRetriever) {

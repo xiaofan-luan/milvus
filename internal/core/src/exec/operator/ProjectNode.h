@@ -15,7 +15,12 @@
 // limitations under the License.
 
 #pragma once
+#include <memory>
+#include <vector>
+
 #include "Operator.h"
+#include "exec/operator/ChunkReadAhead.h"
+#include "exec/operator/SelectedRowsReader.h"
 #include "plan/PlanNode.h"
 
 namespace milvus {
@@ -35,7 +40,7 @@ class PhyProjectNode : public Operator {
 
     bool
     NeedInput() const override {
-        return true;
+        return !is_finished_ && input_ == nullptr && !HasPendingRows();
     }
 
     void
@@ -44,18 +49,36 @@ class PhyProjectNode : public Operator {
     RowVectorPtr
     GetOutput() override;
 
-    // ProjectNode is a stateless pass-through operator: it transforms input
-    // rows on the fly and holds no accumulated state across batches.
-    // It is finished when either:
-    //   - is_finished_: it has processed its single input batch and produced
-    //     output (normal completion after GetOutput succeeds).
-    //   - no_more_input_: the upstream operator has no data at all (e.g.,
-    //     empty segment with active_count=0). In this case GetOutput is never
-    //     called with valid input, so is_finished_ is never set. But since
-    //     no future input can arrive, the operator is logically done.
+    // Finished once the rows selected by the single input bitmap have all been
+    // emitted, or when the upstream operator had no bitmap to offer (e.g. an
+    // empty segment).
     bool
     IsFinished() override {
-        return is_finished_ || no_more_input_;
+        return is_finished_ ||
+               (no_more_input_ && input_ == nullptr && !HasPendingRows());
+    }
+
+    void
+    PrefetchAsync(const std::shared_ptr<folly::CPUThreadPoolExecutor>
+                      prefetch_pool) override {
+        // The rows are known only after filtering. Loading starts with them.
+        prefetch_pool_ = prefetch_pool;
+    }
+
+    void
+    WaitPrefetch() override {
+        if (read_ahead_ != nullptr) {
+            read_ahead_->Wait();
+        }
+    }
+
+    void
+    Close() override {
+        Operator::Close();
+        read_ahead_.reset();
+        readers_.clear();
+        selected_ = {};
+        elements_ = {};
     }
 
     BlockingReason
@@ -69,9 +92,58 @@ class PhyProjectNode : public Operator {
     }
 
  private:
+    // Rows of an element-level bitmap, one per selected element. They are in
+    // primary key order.
+    struct SelectedElements {
+        std::vector<int64_t> row_offsets;
+        std::vector<int32_t> element_indices;
+    };
+
+    bool
+    HasPendingRows() const {
+        return next_row_ < static_cast<int64_t>(selected_.size()) ||
+               next_element_ <
+                   static_cast<int64_t>(elements_.row_offsets.size());
+    }
+
+    void
+    SelectRows(const TargetBitmapView& filtered);
+
+    void
+    SelectElements(const TargetBitmapView& filtered);
+
+    void
+    OpenColumns();
+
+    RowVectorPtr
+    NextRows();
+
+    RowVectorPtr
+    NextElements();
+
+    // Reads `count` rows given by their offsets.
+    VectorPtr
+    ReadField(size_t index, const int64_t* row_offsets, int64_t count) const;
+
     const segcore::SegmentInternalInterface* segment_;
-    bool is_finished_{false};
     const std::vector<FieldId> fields_to_project_;
+    const bool keep_duplicate_keys_;
+    bool is_finished_{false};
+    // The rows to emit. For an element-level bitmap, the rows that `elements_`
+    // refers to.
+    TargetBitmap selected_;
+    SelectedElements elements_;
+    // The first row, or element, that has not been emitted.
+    int64_t next_row_{0};
+    int64_t next_element_{0};
+    // The chunks of the rows before this one are already loaded.
+    int64_t run_end_{0};
+    int64_t batch_rows_{0};
+    std::unique_ptr<ChunkReadAhead> read_ahead_;
+    // Parallel to fields_to_project_. Null for a field whose values do not come
+    // from a column, such as an index or the growing segment's buffers.
+    std::vector<std::unique_ptr<SelectedRowsReader>> readers_;
+    std::shared_ptr<folly::CPUThreadPoolExecutor> prefetch_pool_;
     QueryContext* query_context_;
     OpContext* op_context_;
 };

@@ -257,10 +257,8 @@ GroupingSet::populateTempVectors(int32_t aggregateIndex,
 
 int32_t
 GroupingSet::outputRowCount() const {
-    if (!lookup_) {
-        return 0;
-    }
-    return lookup_->newGroups_.size();
+    // lookup_ only knows the groups that the last input batch added.
+    return hash_table_ ? hash_table_->rows()->allRows().size() : 0;
 }
 
 void

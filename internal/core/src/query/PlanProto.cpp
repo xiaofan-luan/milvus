@@ -569,7 +569,8 @@ BuildProjectAndAggregationNodes(
             std::move(project_id_list),
             std::move(project_name_list),
             std::move(project_type_list),
-            sources);
+            sources,
+            plan::ProjectNode::DuplicateKeys::KeepAll);
     }
 
     // Build AggregationNode
