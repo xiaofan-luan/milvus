@@ -1720,14 +1720,21 @@ TEST(TextMatch, GrowingFirstBatchVisibleImmediately) {
 
 namespace milvus::index {
 struct TextMatchIndexTestAccess {
+    // The tests use an interval of one hour. Inserts count as stopped after two.
     static void
-    ExpireInterval(TextMatchIndex& index) {
-        index.last_commit_time_.store(stdclock::now() - std::chrono::hours(2));
+    ExpireInterval(TextMatchIndex& index,
+                   std::chrono::minutes since_commit = std::chrono::hours(3)) {
+        index.last_commit_time_.store(stdclock::now() - since_commit);
     }
 
     static std::unique_lock<std::mutex>
     HoldWriter(TextMatchIndex& index) {
         return std::unique_lock(index.mtx_);
+    }
+
+    static std::unique_lock<std::mutex>
+    HoldPublishingRead(TextMatchIndex& index) {
+        return std::unique_lock(index.refresh_mtx_);
     }
 };
 }  // namespace milvus::index
@@ -1802,6 +1809,70 @@ TEST(TextMatch, GrowingCoveredReadsSkipBusyWriterAndRetryTail) {
     }
     // No more inserts. Even a zero-floor read retries maintenance.
     EXPECT_EQ(index.MatchQuery(text, 1, 0).count(), 2);
+}
+
+TEST(TextMatch, GrowingCoveredReadsWaitForOtherReadsOnlyAfterInsertsStop) {
+    using Access = milvus::index::TextMatchIndexTestAccess;
+    index::TextMatchIndex index(
+        3600000, "covered_reads_wait", "milvus_tokenizer", "{}", true);
+    index.Commit();
+    index.CreateReader(milvus::index::SetBitsetGrowing, /*manual_reload=*/true);
+    index.RegisterAnalyzer("milvus_tokenizer", "{}");
+    const std::string text = "york";
+    index.AddTextsGrowing(1, &text, nullptr, 0);
+    index.AddTextsGrowing(1, &text, nullptr, 1);
+    auto read = [&] {
+        return std::async(std::launch::async, [&] {
+            return index.MatchQuery(text, 1, /*required_end=*/0).count();
+        });
+    };
+
+    auto publishing = Access::HoldPublishingRead(index);
+    Access::ExpireInterval(index, std::chrono::minutes(90));
+    auto running = read();
+    const auto running_status = running.wait_for(std::chrono::seconds(5));
+    Access::ExpireInterval(index);
+    auto stopped = read();
+    const auto stopped_status = stopped.wait_for(std::chrono::milliseconds(20));
+    publishing.unlock();
+    EXPECT_EQ(running_status, std::future_status::ready);
+    EXPECT_EQ(running.get(), 1);
+    EXPECT_EQ(stopped_status, std::future_status::timeout);
+    EXPECT_EQ(stopped.get(), 2);
+}
+
+// Reads that start together after inserts stop find the same pending tail. One
+// of them publishes it, and all of them must see it.
+TEST(TextMatch, GrowingCoveredReadsStartedTogetherSeeTail) {
+    using Access = milvus::index::TextMatchIndexTestAccess;
+    index::TextMatchIndex index(
+        3600000, "covered_reads_together", "milvus_tokenizer", "{}", true);
+    index.Commit();
+    index.CreateReader(milvus::index::SetBitsetGrowing, /*manual_reload=*/true);
+    index.RegisterAnalyzer("milvus_tokenizer", "{}");
+    const std::string text = "york";
+    int64_t rows = 0;
+    index.AddTextsGrowing(1, &text, nullptr, rows++);
+
+    constexpr int kReaders = 8;
+    for (int round = 0; round < 10; ++round) {
+        index.AddTextsGrowing(1, &text, nullptr, rows++);
+        Access::ExpireInterval(index);
+        std::atomic<int> ready{0};
+        std::vector<std::future<size_t>> readers;
+        for (int i = 0; i < kReaders; ++i) {
+            readers.push_back(std::async(std::launch::async, [&] {
+                ++ready;
+                while (ready.load() < kReaders) {
+                    std::this_thread::yield();
+                }
+                return index.MatchQuery(text, 1, /*required_end=*/0).count();
+            }));
+        }
+        for (auto& reader : readers) {
+            EXPECT_EQ(reader.get(), rows) << "round " << round;
+        }
+    }
 }
 
 TEST(TextMatch, GrowingPendingOffsetsSurviveCommitReloadGap) {

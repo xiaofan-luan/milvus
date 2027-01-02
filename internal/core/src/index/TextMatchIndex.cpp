@@ -488,7 +488,7 @@ TextMatchIndex::Finish() {
 }
 
 bool
-TextMatchIndex::shouldTriggerCommit() {
+TextMatchIndex::shouldTriggerCommit(int64_t intervals) {
     if (commit_interval_in_ms_ == std::numeric_limits<int64_t>::max()) {
         return false;
     }
@@ -503,7 +503,7 @@ TextMatchIndex::shouldTriggerCommit() {
     auto span = (std::chrono::duration<double, std::milli>(
                      stdclock::now() - last_commit_time_.load()))
                     .count();
-    return span > commit_interval_in_ms_;
+    return span > intervals * commit_interval_in_ms_;
 }
 
 void
@@ -562,11 +562,28 @@ TextMatchIndex::RefreshReader(int64_t required, bool wait) {
         return;
     }
 
+    std::unique_lock refresh(refresh_mtx_, std::defer_lock);
     std::unique_lock lock(mtx_, std::defer_lock);
     if (wait) {
         lock.lock();
-    } else if (!lock.try_lock()) {
-        return;
+    } else {
+        // A relaxed read never waits for a writer. It waits for another read
+        // only after inserts have stopped, because every read that starts then
+        // finds the same pending tail. Running inserts publish once per
+        // interval, so a tail that is still pending after two is the last one.
+        // It may also be committed but not reloaded yet.
+        const bool stopped =
+            shouldTriggerCommit(/*intervals=*/2) ||
+            committed_count_.load(std::memory_order_acquire) >
+                reloaded_count_.load(std::memory_order_acquire);
+        if (stopped) {
+            refresh.lock();
+        } else if (!refresh.try_lock()) {
+            return;
+        }
+        if (!lock.try_lock()) {
+            return;
+        }
     }
     if (committed_count_.load(std::memory_order_acquire) < required) {
         CommitLocked();
