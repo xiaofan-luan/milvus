@@ -155,7 +155,8 @@ Schema::Schema(const Schema& other)
       external_spec_(other.external_spec_),
       function_output_field_ids_(other.function_output_field_ids_),
       is_milvus_table_external_(other.is_milvus_table_external_),
-      has_encryption_zone_(other.has_encryption_zone_) {
+      has_encryption_zone_(other.has_encryption_zone_),
+      analyzer_extra_info_(other.analyzer_extra_info_) {
 }
 
 Schema&
@@ -195,6 +196,7 @@ Schema::operator=(const Schema& other) {
     std::swap(function_output_field_ids_, copied.function_output_field_ids_);
     std::swap(is_milvus_table_external_, copied.is_milvus_table_external_);
     std::swap(has_encryption_zone_, copied.has_encryption_zone_);
+    std::swap(analyzer_extra_info_, copied.analyzer_extra_info_);
     std::atomic_store(&loon_arrow_lob_schema_cache_, ArrowSchemaPtr{});
     return *this;
 }

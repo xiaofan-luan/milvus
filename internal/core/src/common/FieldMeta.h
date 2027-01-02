@@ -309,20 +309,6 @@ class FieldMeta {
     TokenizerParams
     get_analyzer_params() const;
 
-    const char*
-    analyzer_extra_info() const {
-        return data_->analyzer_extra_info_
-                   ? data_->analyzer_extra_info_->c_str()
-                   : "";
-    }
-
-    void
-    set_analyzer_extra_info(const std::shared_ptr<const std::string>& info) {
-        auto data = std::make_shared<Data>(*data_);
-        data->analyzer_extra_info_ = info;
-        data_ = std::move(data);
-    }
-
     std::optional<knowhere::MetricType>
     get_metric_type() const {
         Assert(IsVectorDataType(data_->type_));
@@ -550,8 +536,6 @@ class FieldMeta {
         std::string local_format_ = LOCAL_FORMAT_RAW;
         std::optional<milvus::proto::schema::TypeSchema> type_schema_;
         TypeParams array_type_params_;
-        // Node-local FileResource bindings, shared by match fields and their copies.
-        std::shared_ptr<const std::string> analyzer_extra_info_;
     };
 
     explicit FieldMeta(Data data)

@@ -4248,8 +4248,12 @@ SegmentGrowingImpl::CreateTextIndex(FieldId field_id,
         return;
     }
 
-    auto appender = growing_indexes_.StageAppender(
-        field_meta, index_meta_, segcore_config_, id_);
+    auto appender =
+        growing_indexes_.StageAppender(field_meta,
+                                       index_meta_,
+                                       segcore_config_,
+                                       id_,
+                                       schema->get_analyzer_extra_info());
     AssertInfo(appender.has_value() && appender->caps.text_match,
                "field {} is not configured for growing text match",
                field_id.get());
@@ -4423,6 +4427,7 @@ SegmentGrowingImpl::Reopen(SchemaPtr sch) {
                 index_meta_,
                 segcore_config_,
                 id_,
+                sch->get_analyzer_extra_info(),
                 insert_record_.get_data_base(field_id));
             if (!appender.has_value()) {
                 continue;

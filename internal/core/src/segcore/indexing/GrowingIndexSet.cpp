@@ -337,6 +337,7 @@ GrowingIndexSet::Initialize(const Schema& schema,
                                       index_meta,
                                       segcore_config,
                                       segment_id,
+                                      schema.get_analyzer_extra_info(),
                                       insert_record.get_data_base(field_id));
         if (appender.has_value()) {
             staged.emplace(field_id, std::move(*appender));
@@ -350,6 +351,7 @@ GrowingIndexSet::StageAppender(const FieldMeta& field_meta,
                                const IndexMetaPtr& index_meta,
                                const SegcoreConfig& segcore_config,
                                int64_t segment_id,
+                               const std::string& analyzer_extra_info,
                                const VectorBase* field_raw_data) const {
     if (field_meta.enable_match()) {
         const auto unique_id = UniqueFieldId(segment_id, field_meta.get_id());
@@ -365,7 +367,7 @@ GrowingIndexSet::StageAppender(const FieldMeta& field_meta,
                 elements ? DataType::VARCHAR : field_meta.get_data_type(),
                 segcore_config.get_growing_text_commit_interval_ms(),
                 elements ? index::Domain::Element : index::Domain::Row,
-                field_meta.analyzer_extra_info()));
+                analyzer_extra_info.c_str()));
     }
 
     if (field_meta.get_data_type() == DataType::GEOMETRY &&

@@ -356,13 +356,21 @@ TEST(GrowingTextIndexTest, PassSchemaBindingsToGrowingWriters) {
         auto schema = std::make_shared<Schema>();
         schema->AddField(FieldMeta::ParseFrom(field));
         Collection collection(schema);
-        const auto& meta = (*schema)[FieldId(101)];
         const char* bindings = R"({"resource_map":{"words":7}})";
         auto status = SetTextAnalyzerBindings(&collection, bindings);
         ASSERT_EQ(status.error_code, 0) << status.error_msg;
-        EXPECT_STREQ(meta.analyzer_extra_info(), bindings);
-        EXPECT_TRUE(
-            indexes.StageAppender(meta, nullptr, config, 1).has_value());
+        Schema copy(*schema);
+        EXPECT_EQ(copy.get_analyzer_extra_info(), bindings);
+        Schema assigned{};
+        assigned = copy;
+        EXPECT_EQ(assigned.get_analyzer_extra_info(), bindings);
+        auto appender =
+            indexes.StageAppender(assigned[FieldId(101)],
+                                  nullptr,
+                                  config,
+                                  1,
+                                  assigned.get_analyzer_extra_info());
+        EXPECT_TRUE(appender.has_value());
     }
 }
 

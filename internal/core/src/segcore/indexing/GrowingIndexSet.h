@@ -99,6 +99,7 @@ class GrowingIndexSet {
                   const IndexMetaPtr& index_meta,
                   const SegcoreConfig& segcore_config,
                   int64_t segment_id,
+                  const std::string& analyzer_extra_info,
                   const VectorBase* field_raw_data = nullptr) const;
 
     // All nodes and rollback bookkeeping are allocated before appenders_ is
