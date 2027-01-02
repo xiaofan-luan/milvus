@@ -17,6 +17,7 @@
 #include "VectorHasher.h"
 
 #include <cstddef>
+#include <utility>
 
 #include "common/BitUtil.h"
 #include "common/EasyAssert.h"
@@ -49,23 +50,21 @@ VectorHasher::hashValues(const ColumnVectorPtr& column_data,
                   Type);
     } else {
         using T = typename TypeTraits<Type>::NativeType;
+        const auto* values =
+            std::as_const(*column_data).template RawAsValues<T>();
+        const bool has_nulls = column_data->nullCount() != 0;
         for (size_t row_idx = 0; row_idx < column_data->size(); ++row_idx) {
-            if (!column_data->ValidAt(row_idx)) {
-                result[row_idx] =
-                    mix ? milvus::bits::hashMix(result[row_idx], kNullHash)
-                        : kNullHash;
-            } else {
-                const T& raw_value = column_data->ValueAtRef<T>(row_idx);
-                uint64_t hash_value = kNullHash;
+            uint64_t hash_value = kNullHash;
+            if (!has_nulls || column_data->ValidAt(row_idx)) {
                 if constexpr (std::is_floating_point_v<T>) {
-                    hash_value = milvus::NaNAwareHash<T>()(raw_value);
+                    hash_value = milvus::NaNAwareHash<T>()(values[row_idx]);
                 } else {
-                    hash_value = folly::hasher<T>()(raw_value);
+                    hash_value = folly::hasher<T>()(values[row_idx]);
                 }
-                result[row_idx] =
-                    mix ? milvus::bits::hashMix(result[row_idx], hash_value)
-                        : hash_value;
             }
+            result[row_idx] =
+                mix ? milvus::bits::hashMix(result[row_idx], hash_value)
+                    : hash_value;
         }
     }
 }

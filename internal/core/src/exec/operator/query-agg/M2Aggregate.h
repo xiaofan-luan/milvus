@@ -75,13 +75,10 @@ class M2Aggregate : public SimpleNumericAggregate<TInput, double, double> {
     addRawInput(char** groups,
                 int numGroups,
                 const std::vector<VectorPtr>& input) override {
-        auto column = inputColumn(input);
-        for (auto i = 0; i < column->size(); i++) {
-            if (column->ValidAt(i)) {
-                auto x = static_cast<double>(column->ValueAt<TInput>(i));
-                merge(groups[i], 1, x - shiftFor(groups[i], x), 0);
-            }
-        }
+        BaseAggregate::forEachValue(input[0], [&](int64_t i, TInput value) {
+            auto x = static_cast<double>(value);
+            merge(groups[i], 1, x - shiftFor(groups[i], x), 0);
+        });
     }
 
     void
@@ -89,31 +86,25 @@ class M2Aggregate : public SimpleNumericAggregate<TInput, double, double> {
                            int64_t numRows,
                            const std::vector<VectorPtr>& input) override {
         // 2 passes over the batch avoid a division per row.
-        auto column = inputColumn(input);
         int64_t n = 0;
         double shift = 0;
         double sum = 0;
-        for (auto i = 0; i < column->size(); i++) {
-            if (column->ValidAt(i)) {
-                auto x = static_cast<double>(column->ValueAt<TInput>(i));
-                if (n++ == 0) {
-                    shift = shiftFor(group, x);
-                }
-                sum += x - shift;
+        BaseAggregate::forEachValue(input[0], [&](int64_t, TInput value) {
+            auto x = static_cast<double>(value);
+            if (n++ == 0) {
+                shift = shiftFor(group, x);
             }
-        }
+            sum += x - shift;
+        });
         if (n == 0) {
             return;
         }
         auto mean = sum / static_cast<double>(n);
         double m2 = 0;
-        for (auto i = 0; i < column->size(); i++) {
-            if (column->ValidAt(i)) {
-                auto d = static_cast<double>(column->ValueAt<TInput>(i)) -
-                         shift - mean;
-                m2 += d * d;
-            }
-        }
+        BaseAggregate::forEachValue(input[0], [&](int64_t, TInput value) {
+            auto d = static_cast<double>(value) - shift - mean;
+            m2 += d * d;
+        });
         merge(group, n, mean, m2);
     }
 
@@ -128,14 +119,6 @@ class M2Aggregate : public SimpleNumericAggregate<TInput, double, double> {
     }
 
  private:
-    static ColumnVectorPtr
-    inputColumn(const std::vector<VectorPtr>& input) {
-        auto column = std::dynamic_pointer_cast<ColumnVector>(input[0]);
-        AssertInfo(column != nullptr,
-                   "input column for m2 aggregation must be ColumnVector");
-        return column;
-    }
-
     // Returns the shift of the group, set to x if the group has no values.
     double
     shiftFor(char* group, double x) {

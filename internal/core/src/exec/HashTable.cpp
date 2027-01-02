@@ -199,11 +199,8 @@ bool
 HashTable::compareKeys(const char* group,
                        milvus::exec::HashLookup& lookup,
                        milvus::vector_size_t row) {
-    int32_t numKeys = lookup.hashers_.size();
-    for (int32_t i = 0; i < numKeys; i++) {
-        auto& hasher = lookup.hashers_[i];
-        if (!rows_->equals(
-                group, rows()->columnAt(i), hasher->columnData(), row)) {
+    for (const auto& equals : lookup.comparators_) {
+        if (!equals(group, row)) {
             return false;
         }
     }
@@ -269,6 +266,12 @@ void
 HashTable::groupProbe(milvus::exec::HashLookup& lookup) {
     AssertInfo(hashMode_ == HashMode::kHash, "Only support kHash mode for now");
     checkSizeAndAllocateTable(0);
+
+    lookup.comparators_.clear();
+    for (size_t i = 0; i < lookup.hashers_.size(); i++) {
+        lookup.comparators_.emplace_back(rows()->columnAt(i),
+                                         *lookup.hashers_[i]->columnData());
+    }
 
     constexpr int32_t kProbeBatchSize = 4;
     ProbeState state1;

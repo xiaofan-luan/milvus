@@ -15,6 +15,8 @@
 // limitations under the License.
 #pragma once
 
+#include <type_traits>
+#include <utility>
 #include <vector>
 #include <folly/Range.h>
 #include "common/Types.h"
@@ -145,61 +147,70 @@ class RowContainer {
         return *reinterpret_cast<const T*>(group + offset);
     }
 
-    template <DataType Type>
-    inline bool
-    equalsNoNulls(const char* row,
-                  int32_t offset,
-                  const ColumnVectorPtr& column,
-                  vector_size_t index) {
-        if constexpr (Type == DataType::NONE || Type == DataType::ROW ||
-                      Type == DataType::JSON || Type == DataType::ARRAY) {
-            ThrowInfo(UnexpectedError,
-                      "Cannot support complex data type:[ROW/JSON/ARRAY] in "
-                      "rows container for now");
-        } else {
-            using T = typename TypeTraits<Type>::NativeType;
-            const T& raw_value = column->ValueAtRef<T>(index);
-            bool equal = false;
-            if constexpr (std::is_same_v<T, std::string>) {
-                equal = (raw_value == *(strAt(row, offset)));
+    // Compares the values of one input column with the same key of stored
+    // groups. The type and the presence of NULLs are resolved once per column,
+    // not for every row. The column must outlive the comparator.
+    class KeyComparator {
+     public:
+        KeyComparator(RowColumn key, ColumnVector& column)
+            : key_(key),
+              column_(column),
+              values_(std::as_const(column).GetRawData()),
+              equals_(MILVUS_DYNAMIC_TYPE_DISPATCH(
+                  Select, column.type(), column.nullCount() != 0)) {
+        }
+
+        bool
+        operator()(const char* row, vector_size_t index) const {
+            return equals_(*this, row, index);
+        }
+
+     private:
+        using Equals = bool (*)(const KeyComparator&,
+                                const char*,
+                                vector_size_t);
+
+        template <DataType Type>
+        static Equals
+        Select(bool has_nulls) {
+            if constexpr (Type == DataType::NONE || Type == DataType::ROW ||
+                          Type == DataType::JSON || Type == DataType::ARRAY) {
+                ThrowInfo(
+                    UnexpectedError,
+                    "Cannot support complex data type:[ROW/JSON/ARRAY] in "
+                    "rows container for now");
             } else {
-                equal = (milvus::comparePrimitiveAsc(
-                             raw_value, valueAt<T>(row, offset)) == 0);
+                return has_nulls ? &EqualsAs<Type, true>
+                                 : &EqualsAs<Type, false>;
             }
-            return equal;
         }
-    }
 
-    template <DataType Type>
-    inline bool
-    equalsWithNulls(const char* row,
-                    int32_t offset,
-                    int32_t nullByte,
-                    uint8_t nullMask,
-                    const ColumnVectorPtr& column,
-                    vector_size_t index) {
-        bool rowIsNull = isNullAt(row, nullByte, nullMask);
-        bool columnIsNull = !column->ValidAt(index);
-        if (rowIsNull || columnIsNull) {
-            return rowIsNull == columnIsNull;
+        template <DataType Type, bool has_nulls>
+        static bool
+        EqualsAs(const KeyComparator& self,
+                 const char* row,
+                 vector_size_t index) {
+            const bool stored_null =
+                isNullAt(row, self.key_.nullByte(), self.key_.nullMask());
+            const bool input_null = has_nulls && !self.column_.ValidAt(index);
+            if (stored_null || input_null) {
+                return stored_null == input_null;
+            }
+            using T = typename TypeTraits<Type>::NativeType;
+            const T& value = static_cast<const T*>(self.values_)[index];
+            const auto offset = self.key_.offset();
+            if constexpr (std::is_same_v<T, std::string>) {
+                return value == *strAt(row, offset);
+            } else {
+                return comparePrimitiveAsc(value, valueAt<T>(row, offset)) == 0;
+            }
         }
-        return equalsNoNulls<Type>(row, offset, column, index);
-    }
 
-    inline bool
-    equals(const char* row,
-           RowColumn column,
-           const ColumnVectorPtr& column_data,
-           vector_size_t index) {
-        return MILVUS_DYNAMIC_TYPE_DISPATCH(equalsWithNulls,
-                                            column_data->type(),
-                                            row,
-                                            column.offset(),
-                                            column.nullByte(),
-                                            column.nullMask(),
-                                            column_data,
-                                            index);
-    }
+        RowColumn key_;
+        ColumnVector& column_;
+        const void* values_;
+        Equals equals_;
+    };
 
     /// Stores the 'index'th value in 'columnVector' into 'row' at 'columnIndex'.
     void

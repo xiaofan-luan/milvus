@@ -58,6 +58,9 @@ struct HashLookup {
     /// One entry per group-by
     const std::vector<std::unique_ptr<VectorHasher>>& hashers_;
 
+    /// One entry per group-by, bound to the columns of the current batch.
+    std::vector<RowContainer::KeyComparator> comparators_;
+
     /// Set of row numbers of row to probe.
     std::vector<vector_size_t> rows_;
 

@@ -77,6 +77,12 @@ class Aggregate {
     virtual void
     initializeNewGroups(char** groups,
                         folly::Range<const vector_size_t*> indices) {
+        for (const auto i : indices) {
+            AssertInfo(reinterpret_cast<uintptr_t>(groups[i] + offset_) %
+                               accumulatorAlignmentSize() ==
+                           0,
+                       "aggregation value in the groups is not aligned");
+        }
         initializeNewGroupsInternal(groups, indices);
     }
 
@@ -117,10 +123,6 @@ class Aggregate {
     template <typename T>
     T*
     value(char* group) const {
-        AssertInfo(reinterpret_cast<uintptr_t>(group + offset_) %
-                           accumulatorAlignmentSize() ==
-                       0,
-                   "aggregation value in the groups is not aligned");
         return reinterpret_cast<T*>(group + offset_);
     }
 
