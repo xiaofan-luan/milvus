@@ -1,6 +1,7 @@
 package writebuffer
 
 import (
+	"context"
 	"fmt"
 	"math/rand"
 	"testing"
@@ -15,11 +16,14 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v2/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/flushcommon/metacache"
+	"github.com/milvus-io/milvus/internal/flushcommon/metacache/pkoracle"
 	"github.com/milvus-io/milvus/internal/flushcommon/syncmgr"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v2/common"
 	"github.com/milvus-io/milvus/pkg/v2/metrics"
 	"github.com/milvus-io/milvus/pkg/v2/mq/msgstream"
+	"github.com/milvus-io/milvus/pkg/v2/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v2/util/conc"
 	"github.com/milvus-io/milvus/pkg/v2/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v2/util/testutils"
 	"github.com/milvus-io/milvus/pkg/v2/util/tsoutil"
@@ -171,6 +175,46 @@ func (s *L0WriteBufferSuite) SetupTest() {
 	s.metacache.EXPECT().Collection().Return(s.collID).Maybe()
 	s.allocator = allocator.NewMockGIDAllocator()
 	s.allocator.AllocOneF = func() (int64, error) { return int64(tsoutil.ComposeTSByTime(time.Now(), 0)), nil }
+}
+
+// A level zero segment is flushed as a whole once its buffer is taken, also when EvictBuffer takes it. Deletes that come
+// later need a new segment. In the old one they are dropped, or stay in the buffer and hold back the checkpoint.
+func (s *L0WriteBufferSuite) TestDeletesAfterEvictUseNewSegment() {
+	for _, finished := range []bool{true, false} {
+		s.Run(fmt.Sprintf("first_sync_finished_%v", finished), func() {
+			syncMgr := syncmgr.NewMockSyncManager(s.T())
+			mc := metacache.NewMetaCache(&datapb.ChannelWatchInfo{
+				Schema: s.collSchema,
+				Vchan:  &datapb.VchannelInfo{CollectionID: s.collID, ChannelName: s.channelName},
+			}, func(*datapb.SegmentInfo) pkoracle.PkStat {
+				return pkoracle.NewBloomFilterSet()
+			}, metacache.NewBM25StatsFactory)
+			opt := defaultWBOption(mc)
+			opt.idAllocator = allocator.NewLocalAllocator(1, 100)
+			wb, err := NewL0WriteBuffer(s.channelName, mc, syncMgr, opt)
+			s.Require().NoError(err)
+
+			var synced []int64
+			syncMgr.EXPECT().SyncData(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+				func(_ context.Context, task syncmgr.Task, callbacks ...func(error) error) (*conc.Future[struct{}], error) {
+					synced = append(synced, task.SegmentID())
+					if finished {
+						for _, callback := range callbacks {
+							s.NoError(callback(nil))
+						}
+					}
+					return conc.Go(func() (struct{}, error) { return struct{}{}, nil }), nil
+				})
+			for pk := int64(1); pk <= 2; pk++ {
+				msg := s.composeDeleteMsg([]storage.PrimaryKey{storage.NewInt64PrimaryKey(pk)})
+				s.Require().NoError(wb.BufferData(nil, []*msgstream.DeleteMsg{msg}, &msgpb.MsgPosition{Timestamp: 100}, &msgpb.MsgPosition{Timestamp: 200}))
+				wb.EvictBuffer(GetOldestBufferPolicy(1))
+			}
+
+			s.Equal([]int64{1, 2}, synced)
+			s.Zero(wb.MemorySize())
+		})
+	}
 }
 
 func (s *L0WriteBufferSuite) TestBufferData() {
