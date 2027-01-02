@@ -137,11 +137,15 @@ class TextMatchIndex : public InvertedIndexTantivy<std::string> {
     TargetBitmap
     PrepareBitset(std::optional<int64_t> required_end);
 
+    // True if documents are pending and none was committed within this many
+    // commit intervals.
     bool
-    shouldTriggerCommit();
+    shouldTriggerCommit(int64_t intervals = 1);
 
  private:
     mutable std::mutex mtx_;
+    // Held by one relaxed read at a time while it publishes. Taken before mtx_.
+    std::mutex refresh_mtx_;
     std::atomic<stdclock::time_point> last_commit_time_;
     int64_t commit_interval_in_ms_;
     std::atomic<int64_t> added_count_{0};
