@@ -179,7 +179,7 @@ func (p *readSchemaPool) acquire(ctx context.Context, view walview.VChannelWALVi
 
 	// Lazy schema changes can create new text writers on older growing segments.
 	// Keep the analyzer bindings alive for as long as this read schema is pinned.
-	resources, err := fileresource.AcquireTextMatch(ctx, view.Schema)
+	resources, err := fileresource.CollectTextMatchFiles(view.Schema).Acquire(ctx)
 	if err != nil {
 		return nil, err
 	}

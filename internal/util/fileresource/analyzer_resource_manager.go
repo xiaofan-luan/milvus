@@ -277,7 +277,10 @@ func (m *AnalyzerResourceManager) acquire(ctx context.Context, id int64, info *i
 // per-ID flights. Overlapping callers may read the same metadata, but share
 // downloads. A metadata RPC belongs only to its caller and cannot cancel others.
 func (m *AnalyzerResourceManager) Acquire(ctx context.Context, ids []int64, params ...string) (*Resources, error) {
-	names := AnalyzerResourceNames(params)
+	return m.acquireAnalyzers(ctx, ids, AnalyzerResourceNames(params))
+}
+
+func (m *AnalyzerResourceManager) acquireAnalyzers(ctx context.Context, ids []int64, names map[string]struct{}) (*Resources, error) {
 	if len(names) == 0 {
 		ids = nil
 	}

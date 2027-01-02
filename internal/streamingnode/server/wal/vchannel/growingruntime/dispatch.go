@@ -64,7 +64,9 @@ func (r *Runtime) getOrCreateSegment(segmentID int64, partitionID int64) *growin
 	}
 	segment := newGrowingSegment(r.collection, segmentID, partitionID)
 	segment.encodingSchema = r.writeSchema
-	segment.textResources = cloneTextResources(r.writeResources)
+	if r.writeResources != nil {
+		segment.textResources = r.writeResources.Clone()
+	}
 	r.segments[segmentID] = segment
 	r.segmentIDs = append(r.segmentIDs, segmentID)
 	return segment

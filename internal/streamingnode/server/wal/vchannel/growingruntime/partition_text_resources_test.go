@@ -28,10 +28,11 @@ func TestPreparePartitionsRetainsTextBindingsAcrossAlter(t *testing.T) {
 	updated := proto.CloneOf(initial)
 	updated.Version = 1
 	versions := make(map[*fileresource.Resources]int32)
-	defer mockey.Mock(prepareTextResources).To(func(_ context.Context, schema *schemapb.CollectionSchema) (*textResources, error) {
+	defer mockey.Mock((*WriteSchemaChange).Prepare).To(func(s *WriteSchemaChange, _ context.Context) error {
 		resource := &fileresource.Resources{}
-		versions[resource] = schema.GetVersion()
-		return typeutil.NewSharedReference(resource), nil
+		versions[resource] = s.schema.GetVersion()
+		s.resources = typeutil.NewSharedReference(resource)
+		return nil
 	}).Build().UnPatch()
 	defer mockey.Mock((*growingSegment).ensureCSegment).Return(nil).Build().UnPatch()
 	r := newRuntime()

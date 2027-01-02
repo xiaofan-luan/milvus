@@ -135,7 +135,7 @@ func TestGrowingTextMatchRemoteStopWords(t *testing.T) {
 						Data: walview.SegmentSnapshotData{InsertMessages: []message.ImmutableMessage{insert}},
 					}}
 				} else {
-					warm, err := fileresource.AcquireTextMatch(ctx, schema)
+					warm, err := fileresource.CollectTextMatchFiles(schema).Acquire(ctx)
 					require.NoError(t, err)
 					defer warm.Close()
 					require.FileExists(t, cached)

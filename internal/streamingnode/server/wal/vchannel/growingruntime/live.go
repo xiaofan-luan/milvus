@@ -35,7 +35,7 @@ func (r *Runtime) PendingSchemaChange(msg message.ImmutableMessage) *WriteSchema
 	if !messageutil.IsSchemaChange(altered.Header()) {
 		return nil
 	}
-	return &WriteSchemaChange{schema: altered.MustBody().GetUpdates().GetSchema()}
+	return newWriteSchemaChange(altered.MustBody().GetUpdates().GetSchema())
 }
 
 // ApplyPreparedEvent installs the prepared binding at the ALTER's WAL position.

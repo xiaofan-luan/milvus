@@ -60,7 +60,7 @@ func TestGrowingTextMatchResourceLifetime(t *testing.T) {
 	defer fileresource.SetResourceFetcher(nil, nil)
 	inactive := proto.CloneOf(schema)
 	inactive.Fields[0].TypeParams[1].Value = "false"
-	unused, err := fileresource.AcquireTextMatch(t.Context(), inactive)
+	unused, err := fileresource.CollectTextMatchFiles(inactive).Acquire(t.Context())
 	require.NoError(t, err)
 	unused.Close()
 	require.Empty(t, fetches, "a BM25-only field must not trigger index resource downloads")

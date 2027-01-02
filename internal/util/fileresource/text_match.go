@@ -18,6 +18,7 @@ package fileresource
 
 import (
 	"context"
+	"maps"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/analyzer"
@@ -25,38 +26,60 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// TextMatchParams returns only analyzers that need a remote file. Include
-// StructArray children and leave local analyzers on their normal lazy path.
-func TextMatchParams(schema *schemapb.CollectionSchema) []string {
-	var params []string
+type textAnalyzer struct {
+	params string
+	names  map[string]struct{}
+}
+
+// TextMatchFiles keeps the remote analyzer definitions for one schema across retries.
+type TextMatchFiles struct {
+	ids       []int64
+	names     map[string]struct{}
+	analyzers []textAnalyzer
+}
+
+// CollectTextMatchFiles includes StructArray children and skips local analyzers.
+func CollectTextMatchFiles(schema *schemapb.CollectionSchema) *TextMatchFiles {
+	var files *TextMatchFiles
 	for _, field := range typeutil.GetAllFieldSchemas(schema) {
 		if !typeutil.IsTextMatchEnabled(field) {
 			continue
 		}
 		value, ok := common.GetStringValue(field.GetTypeParams(), common.AnalyzerParamKey)
-		if ok && len(AnalyzerResourceNames([]string{value})) != 0 {
-			params = append(params, value)
+		if !ok {
+			continue
 		}
+		names := AnalyzerResourceNames([]string{value})
+		if len(names) == 0 {
+			continue
+		}
+		if files == nil {
+			files = &TextMatchFiles{ids: schema.GetFileResourceIds(), names: make(map[string]struct{})}
+		}
+		maps.Copy(files.names, names)
+		files.analyzers = append(files.analyzers, textAnalyzer{params: value, names: names})
 	}
-	return params
+	return files
 }
 
-// AcquireTextMatch pins the schema's files for the lifetime of the native consumer.
-func AcquireTextMatch(ctx context.Context, schema *schemapb.CollectionSchema) (*Resources, error) {
-	params := TextMatchParams(schema)
-	if len(params) == 0 || !IsPullEnabled() {
+// Acquire pins the files and checks them before a live insert can reach the writer.
+func (f *TextMatchFiles) Acquire(ctx context.Context) (*Resources, error) {
+	if f == nil {
 		return &Resources{}, nil
 	}
-	res, err := Acquire(ctx, schema.GetFileResourceIds(), params...)
+	manager := currentAnalyzerManager()
+	if manager == nil {
+		return &Resources{}, nil
+	}
+	res, err := manager.acquireAnalyzers(ctx, f.ids, f.names)
 	if err != nil {
 		return nil, err
 	}
-	// Check remote files before a live insert can reach the native writer.
 	// Use runtime options so existing fields keep their admission policy.
-	for _, param := range params {
-		a, err := analyzer.NewAnalyzer(param, res.ExtraInfo())
+	for _, field := range f.analyzers {
+		a, err := analyzer.NewAnalyzer(field.params, res.ExtraInfo())
 		if err != nil {
-			res.discardTextFiles(param)
+			res.discardTextFiles(field.names)
 			return nil, err
 		}
 		a.Destroy()
@@ -66,13 +89,9 @@ func AcquireTextMatch(ctx context.Context, schema *schemapb.CollectionSchema) (*
 
 // A successful download may still fail to parse. Repeated ALTER preparation
 // would otherwise renew the idle lease on the same bad file indefinitely.
-func (r *Resources) discardTextFiles(param string) {
+func (r *Resources) discardTextFiles(names map[string]struct{}) {
 	r.Close()
 	m := r.manager
-	if m == nil {
-		return
-	}
-	names := AnalyzerResourceNames([]string{param})
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, entry := range r.entries {

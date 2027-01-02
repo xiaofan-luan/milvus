@@ -14,32 +14,33 @@ import (
 // an empty segment can outlive the schema and open its writer after an ALTER.
 type textResources = typeutil.SharedReference[*fileresource.Resources]
 
-func prepareTextResources(ctx context.Context, schema *schemapb.CollectionSchema) (*textResources, error) {
-	resources, err := fileresource.AcquireTextMatch(ctx, schema)
-	if err != nil {
-		return nil, err
-	}
-	if resources.ExtraInfo() == "" {
-		resources.Close()
-		return nil, nil
-	}
-	return typeutil.NewSharedReference(resources), nil
-}
-
-// WriteSchemaChange holds a schema and its files until the ordered ALTER takes ownership.
+// WriteSchemaChange prepares a write schema for snapshot recovery or an ordered ALTER.
 type WriteSchemaChange struct {
 	schema    *schemapb.CollectionSchema
+	files     *fileresource.TextMatchFiles
 	resources *textResources
 }
 
+func newWriteSchemaChange(schema *schemapb.CollectionSchema) *WriteSchemaChange {
+	return &WriteSchemaChange{schema: schema, files: fileresource.CollectTextMatchFiles(schema)}
+}
+
 func (s *WriteSchemaChange) NeedsFiles() bool {
-	return len(fileresource.TextMatchParams(s.schema)) > 0
+	return s.files != nil
 }
 
 func (s *WriteSchemaChange) Prepare(ctx context.Context) error {
-	var err error
-	s.resources, err = prepareTextResources(ctx, s.schema)
-	return err
+	if !s.NeedsFiles() {
+		return nil
+	}
+	resources, err := s.files.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	if resources.ExtraInfo() != "" {
+		s.resources = typeutil.NewSharedReference(resources)
+	}
+	return nil
 }
 
 func (s *WriteSchemaChange) Close() {
@@ -59,22 +60,15 @@ func (s snapshotTextResources) acquire(ctx context.Context, schema *schemapb.Col
 	version := schema.GetVersion()
 	for _, entry := range s[version] {
 		if proto.Equal(entry.schema, schema) {
-			return cloneTextResources(entry.resources), nil
+			return entry.resources.Clone(), nil
 		}
 	}
-	resources, err := prepareTextResources(ctx, schema)
-	if err != nil || resources == nil {
+	entry := newWriteSchemaChange(schema)
+	if err := entry.Prepare(ctx); err != nil || entry.resources == nil {
 		return nil, err
 	}
-	s[version] = append(s[version], &WriteSchemaChange{schema: schema, resources: resources})
-	return cloneTextResources(resources), nil
-}
-
-func cloneTextResources(resources *textResources) *textResources {
-	if resources == nil {
-		return nil
-	}
-	return resources.Clone()
+	s[version] = append(s[version], entry)
+	return entry.resources.Clone(), nil
 }
 
 func (s snapshotTextResources) close() {

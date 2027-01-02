@@ -36,10 +36,14 @@ func SetResourceFetcher(downloader storage.ChunkManager, fetch ResourceFetcher) 
 	}
 }
 
-func IsPullEnabled() bool {
+func currentAnalyzerManager() *AnalyzerResourceManager {
 	analyzerResources.RLock()
 	defer analyzerResources.RUnlock()
-	return analyzerResources.manager != nil
+	return analyzerResources.manager
+}
+
+func IsPullEnabled() bool {
+	return currentAnalyzerManager() != nil
 }
 
 // CloseAnalyzerResourceManager releases idle files at server shutdown. Active
@@ -58,9 +62,7 @@ func Acquire(ctx context.Context, ids []int64, params ...string) (*Resources, er
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	analyzerResources.RLock()
-	manager := analyzerResources.manager
-	analyzerResources.RUnlock()
+	manager := currentAnalyzerManager()
 	if manager == nil {
 		return &Resources{}, nil
 	}
@@ -72,9 +74,7 @@ func AcquireAdmitted(ctx context.Context, bindings []*internalpb.FileResourceInf
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	analyzerResources.RLock()
-	manager := analyzerResources.manager
-	analyzerResources.RUnlock()
+	manager := currentAnalyzerManager()
 	resources := &Resources{}
 	storageName := ""
 	var err error
@@ -97,9 +97,7 @@ func AcquireAdmitted(ctx context.Context, bindings []*internalpb.FileResourceInf
 // AcquireNamed resolves the current resource identity before sharing its download.
 // Name lookups are deliberately not cached across Add/Remove operations.
 func AcquireNamed(ctx context.Context, name string) (*Resources, error) {
-	analyzerResources.RLock()
-	manager := analyzerResources.manager
-	analyzerResources.RUnlock()
+	manager := currentAnalyzerManager()
 	if manager == nil {
 		return nil, merr.WrapErrServiceNotReadyMsg("resource fetcher is not installed")
 	}
