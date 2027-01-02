@@ -9,13 +9,16 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	mock_segcore "github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/util/function/chain"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/execution/executiontest"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/testutils"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
@@ -47,6 +50,25 @@ func TestViewSearchRawNQSlices(t *testing.T) {
 	for _, r := range slices {
 		r.GetMetadata()
 		r.Release()
+	}
+}
+
+func TestMergedScanUsesHighestTextGuarantee(t *testing.T) {
+	for _, level := range []commonpb.ConsistencyLevel{commonpb.ConsistencyLevel_Bounded, commonpb.ConsistencyLevel_Eventually} {
+		members := make([]SegmentSearchMember, 3)
+		for i, ts := range []uint64{1, 90, 60} {
+			req := &querypb.SearchRequest{Req: &internalpb.SearchRequest{
+				ConsistencyLevel: level, MvccTimestamp: 100, GuaranteeTimestamp: ts,
+			}}
+			members[i].Input = &PreparedViewSearch{search: &Search{req: req}, request: &segcore.SearchRequest{}}
+		}
+		first, highest, last := members[0].Input, members[1].Input, members[2].Input
+		require.Same(t, first.request, mergedScanRequest(segments.SegmentTypeSealed, members))
+		require.Same(t, highest.request, mergedScanRequest(segments.SegmentTypeGrowing, members))
+		require.Same(t, first, members[0].Input)
+		require.EqualValues(t, 1, first.search.req.Req.GuaranteeTimestamp)
+		// A different segment of the same request may share fewer members.
+		require.Same(t, last.request, mergedScanRequest(segments.SegmentTypeGrowing, []SegmentSearchMember{members[0], members[2]}))
 	}
 }
 

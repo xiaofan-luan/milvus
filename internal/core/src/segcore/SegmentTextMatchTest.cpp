@@ -317,6 +317,34 @@ TEST(SegmentTextMatchTest, GrowingReadThatMustSeeItsRowsCommitsThem) {
                       Rows{1});
         }
         EXPECT_EQ(seg->PinGrowingIndex(nullptr, text).CoveredRowEnd(), 2);
+
+        // The same MVCC snapshot can have different guarantees. In
+        // particular, an iterator can require its exact timestamp even
+        // when the consistency level is Eventually.
+        for (auto level :
+             {ConsistencyLevel::Bounded, ConsistencyLevel::Eventually}) {
+            auto growing = make_segment();
+            auto read = [&](Timestamp guarantee, int64_t active, Timestamp ts) {
+                PlanOptions options;
+                options.guarantee_ts = guarantee;
+                return rows(ExecuteQueryExprImpl(match,
+                                                 growing.get(),
+                                                 active,
+                                                 ts,
+                                                 0,
+                                                 true,
+                                                 nullptr,
+                                                 level,
+                                                 options));
+            };
+            EXPECT_EQ(read(1, 4, 3), Rows{0});
+            EXPECT_EQ(read(3, 2, 1), Rows{0});
+            EXPECT_EQ(growing->PinGrowingIndex(nullptr, text).CoveredRowEnd(),
+                      2);
+            EXPECT_EQ(read(3, 4, 3), (Rows{0, 2}));
+            EXPECT_EQ(growing->PinGrowingIndex(nullptr, text).CoveredRowEnd(),
+                      4);
+        }
     }
 }
 

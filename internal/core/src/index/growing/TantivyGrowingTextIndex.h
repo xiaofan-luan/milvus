@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -63,6 +64,8 @@ class TantivyGrowingTextIndex final : public IGrowingIndex,
     Family() const override;
 
  private:
+    friend struct GrowingTextIndexTestAccess;
+
     struct OwnedBatch {
         int64_t document_begin{0};
         std::vector<std::string> values;
@@ -85,6 +88,9 @@ class TantivyGrowingTextIndex final : public IGrowingIndex,
     CommitAndPublish();
 
     std::mutex writer_mutex_;
+    // Only readers doing optional maintenance take this lock. Append never
+    // takes it and its holder never waits for writer_mutex_.
+    std::mutex refresh_mutex_;
     std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> writer_;
     GrowingCommitPolicy commit_policy_;
     DataType value_type_{DataType::NONE};
@@ -95,7 +101,9 @@ class TantivyGrowingTextIndex final : public IGrowingIndex,
     int64_t document_count_{0};
     int64_t accepted_end_{0};
     int64_t committed_end_{0};
-    int64_t published_end_{0};
+    // Updated after PublishSnapshot succeeds. A nonzero value is a lower
+    // bound on the row coverage of a subsequent pin.
+    std::atomic<int64_t> published_end_{0};
     bool needs_recovery_{false};
 };
 

@@ -22,7 +22,9 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <future>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -46,6 +48,26 @@
 #include "knowhere/comp/index_param.h"
 #include "knowhere/version.h"
 #include "common/Geometry.h"
+
+namespace milvus::index {
+struct GrowingTextIndexTestAccess {
+    static std::unique_lock<std::mutex>
+    HoldWriter(TantivyGrowingTextIndex& owner) {
+        return std::unique_lock(owner.writer_mutex_);
+    }
+
+    static std::unique_lock<std::mutex>
+    HoldRefresh(TantivyGrowingTextIndex& owner) {
+        return std::unique_lock(owner.refresh_mutex_);
+    }
+
+    static void
+    SetElapsed(TantivyGrowingTextIndex& owner, std::chrono::minutes elapsed) {
+        owner.commit_policy_.NoteCommitted(GrowingCommitPolicy::Clock::now() -
+                                           elapsed);
+    }
+};
+}  // namespace milvus::index
 
 namespace milvus::index::test {
 namespace {
@@ -464,6 +486,87 @@ TEST(GrowingIndexContractTest, TextCommitsRequiredRowsBeforeItsInterval) {
     EXPECT_EQ(owner.PinSnapshot().CoveredRowEnd(), 2);
     owner.CommitIfNeeded(3);
     EXPECT_EQ(owner.PinSnapshot().CoveredRowEnd(), 4);
+}
+
+TEST(GrowingIndexContractTest, TextOnlyWaitsForUncoveredRows) {
+    using Access = GrowingTextIndexTestAccess;
+    TantivyGrowingTextIndex owner(
+        "covered", "milvus_tokenizer", "{}", DataType::VARCHAR, 3600000);
+    const std::array<std::string_view, 2> values{"alpha", "beta"};
+    const TextBatch batch{values.size(), values.data(), nullptr};
+    owner.Append(0, batch);
+    owner.CommitIfNeeded();
+    auto first = owner.PinSnapshot();
+    ASSERT_EQ(first.CoveredRowEnd(), 2);
+    owner.Append(2, batch);
+    Access::SetElapsed(owner, std::chrono::hours(3));
+
+    // Even when maintenance is overdue, an appender cannot hold up a read
+    // whose requested prefix is already published.
+    auto writer = Access::HoldWriter(owner);
+    auto covered = std::async(std::launch::async, [&] {
+        owner.CommitIfNeeded(0);
+        owner.CommitIfNeeded(2);
+        return owner.PinSnapshot().CoveredRowEnd();
+    });
+    const auto status = covered.wait_for(std::chrono::seconds(5));
+    writer.unlock();
+    ASSERT_EQ(status, std::future_status::ready);
+    EXPECT_EQ(covered.get(), 2);
+
+    // An uncovered floor must wait even inside the commit interval.
+    Access::SetElapsed(owner, std::chrono::minutes(0));
+    writer.lock();
+    std::promise<void> started;
+    auto missing = std::async(std::launch::async, [&] {
+        started.set_value();
+        owner.CommitIfNeeded(3);
+        return owner.PinSnapshot().CoveredRowEnd();
+    });
+    started.get_future().wait();
+    EXPECT_EQ(missing.wait_for(std::chrono::milliseconds(20)),
+              std::future_status::timeout);
+    writer.unlock();
+    EXPECT_EQ(missing.get(), 4);
+    EXPECT_EQ(first.CoveredRowEnd(), 2);
+}
+
+TEST(GrowingIndexContractTest, TextReadersJoinOnlyAnOverdueRefresh) {
+    using Access = GrowingTextIndexTestAccess;
+    TantivyGrowingTextIndex owner(
+        "tail", "milvus_tokenizer", "{}", DataType::VARCHAR, 3600000);
+    std::string_view value = "tail";
+    owner.Append(0, {1, &value, nullptr});
+    owner.CommitIfNeeded();
+    owner.Append(1, {1, &value, nullptr});
+    auto read = [&] {
+        owner.CommitIfNeeded(0);
+        return owner.PinSnapshot().CoveredRowEnd();
+    };
+    // During the first interval after becoming due, readers can use the
+    // previous snapshot while another reader refreshes.
+    Access::SetElapsed(owner, std::chrono::minutes(90));
+    auto refresh = Access::HoldRefresh(owner);
+    auto recent = std::async(std::launch::async, read);
+    const auto status = recent.wait_for(std::chrono::seconds(5));
+    refresh.unlock();
+    ASSERT_EQ(status, std::future_status::ready);
+    EXPECT_EQ(recent.get(), 1);
+
+    // After two intervals readers join the pending refresh. Even if the
+    // first refresher did no work, the next read retries without an insert.
+    Access::SetElapsed(owner, std::chrono::hours(3));
+    refresh.lock();
+    std::promise<void> started;
+    auto overdue = std::async(std::launch::async, [&] {
+        started.set_value();
+        return read();
+    });
+    started.get_future().wait();
+    EXPECT_EQ(overdue.wait_for(std::chrono::milliseconds(20)),
+              std::future_status::timeout);
+    refresh.unlock();
+    EXPECT_EQ(overdue.get(), 2);
 }
 
 TEST(GrowingIndexContractTest, EmptyStringAndNullRowsStayDistinct) {

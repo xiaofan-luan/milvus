@@ -16,13 +16,14 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 
 namespace milvus::index {
 
-// Writer-local cadence only. The serialized writer calls NoteCommitted after
-// publication succeeds. Reader coverage belongs exclusively to GrowingIndexSnapshotPin.
+// Only the writer advances the clock, after a successful publication. A
+// contending reader can check how long publication has been deferred.
 class GrowingCommitPolicy {
  public:
     using Clock = std::chrono::steady_clock;
@@ -33,17 +34,29 @@ class GrowingCommitPolicy {
 
     bool
     ShouldCommit() const {
-        return Clock::now() - last_commit_time_ >= interval_;
+        return Elapsed() >= interval_;
+    }
+
+    bool
+    Overdue() const {
+        // Divide the elapsed time so even an INT64_MAX interval is safe.
+        return Elapsed() / 2 >= interval_;
     }
 
     void
-    NoteCommitted() {
-        last_commit_time_ = Clock::now();
+    NoteCommitted(Clock::time_point now = Clock::now()) {
+        last_commit_time_.store(now, std::memory_order_relaxed);
     }
 
  private:
+    std::chrono::milliseconds
+    Elapsed() const {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            Clock::now() - last_commit_time_.load(std::memory_order_relaxed));
+    }
+
     const std::chrono::milliseconds interval_;
-    Clock::time_point last_commit_time_;
+    std::atomic<Clock::time_point> last_commit_time_;
 };
 
 }  // namespace milvus::index

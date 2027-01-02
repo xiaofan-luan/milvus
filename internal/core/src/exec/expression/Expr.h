@@ -718,6 +718,7 @@ class SegmentExpr : public Expr {
           active_count_(active_count),
           batch_size_(batch_size),
           consistency_level_(consistency_level),
+          guarantee_ts_(plan_options.guarantee_ts),
           is_json_contains_(is_json_contains),
           expr_use_json_stats_(plan_options.expr_use_json_stats) {
         AssertInfo(
@@ -3141,17 +3142,26 @@ class SegmentExpr : public Expr {
                    "selected index key is absent from field {} metadata",
                    field_id_.get());
         if (segment_->type() == SegmentType::Growing) {
-            // A growing text index commits new rows on an interval, and text
-            // operators have no raw-data fallback: a row that waits for the
-            // commit is NULL. Only Bounded and Eventually reads accept stale
-            // data. All other reads ask for every row that they see.
-            const bool may_lag =
-                consistency_level_ ==
-                    proto::common::ConsistencyLevel::Bounded ||
-                consistency_level_ ==
-                    proto::common::ConsistencyLevel::Eventually;
-            growing_index_pin_ = segment_->PinGrowingIndex(
-                op_ctx_, field_id_, may_lag ? 0 : active_count_);
+            // A text predicate has no raw fallback. Require the prefix through
+            // GuaranteeTs, which can be older than the query's MVCC snapshot.
+            // Coverage is in rows even for a struct array with empty rows.
+            using Level = proto::common::ConsistencyLevel;
+            int64_t required_end = active_count_;
+            if (consistency_level_ == Level::Bounded ||
+                consistency_level_ == Level::Eventually) {
+                required_end = 0;
+                // Ordinary Eventually reads carry the sentinel 1. A fixed
+                // snapshot (e.g. an iterator) can supply a real timestamp.
+                if (entry->caps.text_match && guarantee_ts_ != 0 &&
+                    !(consistency_level_ == Level::Eventually &&
+                      guarantee_ts_ == 1)) {
+                    required_end =
+                        std::min(active_count_,
+                                 segment_->get_active_count(guarantee_ts_));
+                }
+            }
+            growing_index_pin_ =
+                segment_->PinGrowingIndex(op_ctx_, field_id_, required_end);
             if (!growing_index_pin_) {
                 return fail(DeclineReason::IndexUnusable);
             }
@@ -4078,6 +4088,7 @@ class SegmentExpr : public Expr {
     std::shared_ptr<TargetBitmap> cached_match_res_{nullptr};
 
     int32_t consistency_level_{0};
+    Timestamp guarantee_ts_{0};
 
     // Cache for ngram Phase1 result (stays independent, not part of unified path).
     std::shared_ptr<TargetBitmap> cached_phase1_res_{nullptr};

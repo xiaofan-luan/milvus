@@ -38,6 +38,9 @@ struct PlanOptions {
     // Non-null when execution features are requested. Operators share their
     // query context's recorder. Segment scans merge theirs into the plan recorder.
     std::shared_ptr<FeatureRecorder> feature_recorder;
+    // The effective request timestamp can be older than the MVCC snapshot.
+    // Zero means the caller did not supply a guarantee.
+    Timestamp guarantee_ts{0};
 };
 
 // Base of all Nodes

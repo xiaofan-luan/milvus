@@ -6370,6 +6370,31 @@ TEST_P(MatchExprStructText,
         }
         ASSERT_EQ(empty_growing->PinGrowingIndex(nullptr, body).CoveredRowEnd(),
                   2);
+
+        // Row 2 is empty. Its timestamp still requires three covered rows,
+        // although the first three rows only contain two text documents.
+        auto bytes = handle.Parse(
+            R"(match_any(reviews, text_match($[body], "needle")))");
+        auto plan =
+            CreateRetrievePlanByExpr(schema, bytes.data(), bytes.size());
+        PlanOptions options;
+        options.guarantee_ts = 2;
+        auto hits = ExecuteQueryExprImpl(
+            plan->plan_node_->plannodes_->sources().front(),
+            empty_growing.get(),
+            5,
+            MAX_TIMESTAMP,
+            0,
+            true,
+            nullptr,
+            ConsistencyLevel::Bounded,
+            options);
+        ASSERT_EQ(hits.size(), 5);
+        EXPECT_TRUE(hits[1]);
+        EXPECT_FALSE(hits[2]);
+        EXPECT_TRUE(hits[3]);
+        EXPECT_EQ(empty_growing->PinGrowingIndex(nullptr, body).CoveredRowEnd(),
+                  5);
     }
 
     // 2. Compound OR/AND and pure-text three-valued semantics across all 5

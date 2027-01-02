@@ -158,8 +158,11 @@ reader dependencies, Count, validity/offset mapping, and the coverage bound.
 - when the snapshot is empty or the capability is not satisfied, the consumer uses the
   corresponding raw fallback;
 - text operators have no raw fallback, so a row beyond the coverage is NULL. Bounded and Eventually
-  reads accept that. All other reads pass the query-visible row end to `PinGrowingIndex`, and the
-  owner commits first when its published coverage ends before it.
+  reads require the rows through their effective guarantee timestamp, capped at the query-visible
+  row end. An ordinary Eventually read has no minimum prefix. Other levels require all visible rows.
+  The text writer publishes a first snapshot before any read. With enough coverage, a read can
+  pin the last snapshot while an append is running. Readers still attempt periodic publication
+  after inserts stop and can wait for a peer refreshing an overdue batch.
 
 A Tantivy/R-Tree snapshot can bind an immutable engine view. A Knowhere snapshot can bind the same
 live Add/Search engine, so a pin fixes the reader record, its dependencies, and the queryable

@@ -238,7 +238,8 @@ ExecuteQueryExprImpl(std::shared_ptr<milvus::plan::PlanNode> plannode,
                      int64_t entity_ttl_physical_time_us,
                      bool pin_snapshot,
                      SchemaPtr read_schema = nullptr,
-                     int32_t consistency_level = 0) {
+                     int32_t consistency_level = 0,
+                     const PlanOptions& options = {}) {
     auto plan_fragment = plan::PlanFragment(plannode);
 
     auto query_context = std::make_shared<milvus::exec::QueryContext>(
@@ -248,7 +249,7 @@ ExecuteQueryExprImpl(std::shared_ptr<milvus::plan::PlanNode> plannode,
         timestamp,
         0,
         consistency_level,
-        milvus::query::PlanOptions(),
+        options,
         std::make_shared<milvus::exec::QueryConfig>(),
         nullptr,
         std::unordered_map<std::string,

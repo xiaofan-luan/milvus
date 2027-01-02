@@ -172,7 +172,7 @@ TantivyGrowingTextIndex::PublishCommitted() {
                                                       payload_bytes);
     auto index = std::make_shared<TextIndex>(std::move(storage), domain_);
     PublishSnapshot(std::move(index), committed_end_);
-    published_end_ = committed_end_;
+    published_end_.store(committed_end_, std::memory_order_release);
     commit_policy_.NoteCommitted();
 }
 
@@ -201,7 +201,26 @@ TantivyGrowingTextIndex::CommitAndPublish() {
 
 void
 TantivyGrowingTextIndex::CommitIfNeeded(int64_t required_row_end) {
-    std::lock_guard lock(writer_mutex_);
+    const auto covered = published_end_.load(std::memory_order_acquire);
+    std::unique_lock refresh(refresh_mutex_, std::defer_lock);
+    std::unique_lock lock(writer_mutex_, std::defer_lock);
+    if (covered == 0 || covered < required_row_end) {
+        // A first reader needs an actual snapshot, even with a zero floor.
+        lock.lock();
+    } else {
+        // Append publishes periodically. After two intervals without a
+        // publication, let concurrent readers join a peer publishing the
+        // last batch. A busy appender can always be skipped.
+        if (!refresh.try_lock()) {
+            if (!commit_policy_.Overdue()) {
+                return;
+            }
+            refresh.lock();
+        }
+        if (!lock.try_lock()) {
+            return;
+        }
+    }
     if (needs_recovery_) {
         RecoverUncommitted();
     }

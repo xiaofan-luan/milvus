@@ -50,6 +50,9 @@ GetGroupSize(CSearchPlan plan);
 void
 SetSearchPlanTakeForOutputAllowed(CSearchPlan plan, bool allowed);
 
+void
+SetSearchPlanGuaranteeTimestamp(CSearchPlan plan, uint64_t guarantee_ts);
+
 CStatus
 GetFieldID(CSearchPlan plan, int64_t* field_id);
 
@@ -87,6 +90,9 @@ DeleteRetrievePlan(CRetrievePlan plan);
 
 void
 SetRetrievePlanTakeForOutputAllowed(CRetrievePlan plan, bool allowed);
+
+void
+SetRetrievePlanGuaranteeTimestamp(CRetrievePlan plan, uint64_t guarantee_ts);
 
 typedef enum CRetrieveMode {
     RetrieveModeNormal = 0,

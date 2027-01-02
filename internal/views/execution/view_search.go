@@ -6,6 +6,7 @@ import (
 
 	"github.com/apache/arrow/go/v17/arrow"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/util/function/chain"
@@ -54,6 +55,23 @@ type SegmentSearchMember struct {
 	DeferExport bool
 }
 
+// The scheduler matches MVCC, consistency level and plan, but relaxed
+// searches can require different growing text prefixes. Borrow the plan with
+// the highest guarantee without mutating plans shared with other scans.
+func mergedScanRequest(kind segments.SegmentType, members []SegmentSearchMember) *segcore.SearchRequest {
+	input := members[0].Input
+	level := input.search.req.GetReq().GetConsistencyLevel()
+	if kind != segments.SegmentTypeGrowing || (level != commonpb.ConsistencyLevel_Bounded && level != commonpb.ConsistencyLevel_Eventually) {
+		return input.request
+	}
+	for _, member := range members[1:] {
+		if member.Input.search.req.GetReq().GetGuaranteeTimestamp() > input.search.req.GetReq().GetGuaranteeTimestamp() {
+			input = member.Input
+		}
+	}
+	return input.request
+}
+
 // ScanMergedViewSegment uses a private native request. Other segments of any
 // member may be scanning with a different set of vectors at the same time.
 // A shared scan/split failure affects every member. After a successful split,
@@ -69,7 +87,8 @@ func ScanMergedViewSegment(ctx context.Context, segment segments.Segment, member
 	}
 	var raw *segments.SearchResult
 	var sharedColdRead uint64
-	err := members[0].Input.request.WithPlaceholderGroup(merged.placeholderGroup, func(req *segcore.SearchRequest) error {
+	request := mergedScanRequest(segment.Type(), members)
+	err := request.WithPlaceholderGroup(merged.placeholderGroup, func(req *segcore.SearchRequest) error {
 		results, err := segments.SearchSelectedSegments(ctx, req, []segments.Segment{segment})
 		if err != nil {
 			return err

@@ -67,6 +67,11 @@ func (plan *SearchPlan) GetGroupSize() int64 {
 	return int64(groupSize)
 }
 
+// SetGuaranteeTimestamp sets the read floor before concurrent segment scans.
+func (plan *SearchPlan) SetGuaranteeTimestamp(ts typeutil.Timestamp) {
+	C.SetSearchPlanGuaranteeTimestamp(plan.cSearchPlan, C.uint64_t(ts))
+}
+
 func (plan *SearchPlan) SetTakeForOutputAllowed(allowed bool) {
 	C.SetSearchPlanTakeForOutputAllowed(plan.cSearchPlan, C.bool(allowed))
 }
@@ -147,6 +152,7 @@ func NewSearchRequest(collection *CCollection, req *querypb.SearchRequest, place
 		return nil, err
 	}
 
+	plan.SetGuaranteeTimestamp(req.GetReq().GetGuaranteeTimestamp())
 	cl := req.GetReq().GetConsistencyLevel()
 
 	return &SearchRequest{
@@ -303,6 +309,11 @@ func (plan *RetrievePlan) ShouldIgnoreNonPk() bool {
 
 func (plan *RetrievePlan) SetIgnoreNonPk(ignore bool) {
 	plan.ignoreNonPk = ignore || plan.candidateMode
+}
+
+// SetGuaranteeTimestamp sets the read floor before concurrent segment scans.
+func (plan *RetrievePlan) SetGuaranteeTimestamp(ts typeutil.Timestamp) {
+	C.SetRetrievePlanGuaranteeTimestamp(plan.cRetrievePlan, C.uint64_t(ts))
 }
 
 func (plan *RetrievePlan) SetTakeForOutputAllowed(allowed bool) {
