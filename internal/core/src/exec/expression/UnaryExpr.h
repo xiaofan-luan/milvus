@@ -1170,7 +1170,7 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
     std::unique_ptr<index::ITextMatchQuery> text_match_query_;
     // Time it has taken without a complete result.
     int64_t text_match_us_{0};
-    bool text_match_observed_{false};
+    ExprResCacheManager::AdmissionTicket text_match_admission_{};
 
     // Cached regex objects — constructed once per segment, reused across batches.
     bool regex_cache_inited_{false};

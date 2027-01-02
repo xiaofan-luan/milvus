@@ -2060,21 +2060,20 @@ PhyUnaryRangeFilterExpr::DetermineExecPath() {
 
 bool
 PhyUnaryRangeFilterExpr::TextMatchBelongsInCache() {
-    if (text_match_observed_ || !enable_sub_expr_cache_write_ ||
-        !ExprResCacheManager::IsEnabled() || !HasExprCacheIdentity()) {
+    if (text_match_admission_.config_epoch != 0 ||
+        !enable_sub_expr_cache_write_ || !ExprResCacheManager::IsEnabled() ||
+        !HasExprCacheIdentity()) {
         return false;
     }
-    ExprResCacheManager::AdmissionTicket ticket;
     RunExprCacheBestEffort([&]() {
-        ticket = ExprResCacheManager::Instance().ObserveMiss(
+        text_match_admission_ = ExprResCacheManager::Instance().ObserveMiss(
             MakeExprCacheKey(CacheSignature()),
             active_count_,
             segment_->type(),
             text_match_us_);
     });
-    // Too fast so far: ask again after the next batch.
-    text_match_observed_ = ticket.config_epoch != 0;
-    return ticket.admitted;
+    // A zero epoch means the latency gate has not counted this evaluation yet.
+    return text_match_admission_.admitted;
 }
 
 VectorPtr
@@ -2220,7 +2219,8 @@ PhyUnaryRangeFilterExpr::ExecTextMatch(EvalCtx& context) {
                 ? segment_
                 : nullptr;
         const ExprCacheFlightOptions flight_options{
-            op_ctx_ ? &op_ctx_->cancellation_token : nullptr};
+            op_ctx_ ? &op_ctx_->cancellation_token : nullptr,
+            text_match_admission_};
         auto cached = exec::ExprCacheHelper::GetOrCompute(
             cache_segment,
             snapshot_,

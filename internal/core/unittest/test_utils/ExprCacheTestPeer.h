@@ -31,6 +31,14 @@ class ExprCacheTestPeer {
     using DiskPutStage = ExprResCacheManager::DiskPutStage;
     using ReadHandle = ExprResCacheManager::ReadHandle;
 
+    // Probe a counter at a different threshold without resetting the cache.
+    static bool
+    RecordAndCheckFrequency(ExprResCacheManager& manager,
+                            uint64_t key_hash,
+                            uint8_t threshold) {
+        return manager.frequency_tracker_.RecordAndCheck(key_hash, threshold);
+    }
+
     // Model ownership held inside an immediate read while lifecycle operations
     // run. This does not probe a disk slot or update segment Clock usage.
     static ReadHandle

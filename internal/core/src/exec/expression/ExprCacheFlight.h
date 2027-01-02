@@ -42,6 +42,9 @@ struct ExprCacheFlightConfig {
 // full-row bitmap contract. Never use for passive/batched miss capture.
 struct ExprCacheFlightOptions {
     const folly::CancellationToken* cancel{nullptr};
+    // A prior candidate evaluation may already have counted this miss.
+    // Reuse its decision even when single-flight is disabled or bypassed.
+    ExprResCacheManager::AdmissionTicket admission{};
 };
 
 class ExprCacheFlightCoordinator {

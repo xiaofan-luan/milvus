@@ -38,6 +38,7 @@
 #include "exec/expression/EvalCtx.h"
 #include "exec/expression/Expr.h"
 #include "exec/expression/ExprCache.h"
+#include "exec/expression/ExprCacheFlight.h"
 #include "expr/ITypeExpr.h"
 #include "index/Families.h"
 #include "index/IndexCacheConfig.h"
@@ -49,6 +50,7 @@
 #include "query/ExecPlanNodeVisitor.h"
 #include "segcore/SegcoreConfig.h"
 #include "segcore/test_utils/TextMatchTestUtils.h"
+#include "test_utils/ExprCacheTestPeer.h"
 #include "test_utils/SegcoreConfigUtils.h"
 
 using namespace milvus;
@@ -719,6 +721,30 @@ TEST(TextMatchCandidateTest, ConditionsThatComeBackFillTheCache) {
                 ExpectSameRows(RunFilter(leaf, segment.get(), kRows), hits);
                 ExpectSameRows(RunFilter(Not(leaf), segment.get(), kRows),
                                misses);
+            }
+            // The second miss evaluates the candidates and fills the cache.
+            // Both stages together must count as just one observation.
+            auto& manager = exec::ExprResCacheManager::Instance();
+            const exec::ExprResCacheManager::Key key{
+                segment->get_segment_id(),
+                leaf->CacheSignature(),
+                segment->CaptureReadSnapshot()->GetExprCacheGeneration()};
+            for (bool single_flight : {true, false}) {
+                SCOPED_TRACE(single_flight);
+                ConfigureCache(0, 2);
+                ASSERT_TRUE(
+                    manager.Flights().Configure({.enabled = single_flight}));
+                const auto first =
+                    manager.ObserveMiss(key, kRows, segment->type(), 0);
+                ASSERT_FALSE(first.admitted);
+                EXPECT_EQ(lookups(filter), pks.size());
+                EXPECT_EQ(cached(), 1);
+                EXPECT_EQ(lookups(filter), 0);
+                // The next two observations must be #3 and #4.
+                EXPECT_FALSE(exec::ExprCacheTestPeer::RecordAndCheckFrequency(
+                    manager, first.key_hash, 4));
+                EXPECT_TRUE(exec::ExprCacheTestPeer::RecordAndCheckFrequency(
+                    manager, first.key_hash, 4));
             }
             for (const bool enabled : {true, false}) {
                 ConfigureCache(60'000'000);

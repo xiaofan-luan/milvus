@@ -206,7 +206,13 @@ class ExprCacheHelper {
             }
         }
 
-        const bool cache_can_write = cache_eligible && enable_cache_write;
+        auto ticket = flight_options ? flight_options->admission
+                                     : ExprResCacheManager::AdmissionTicket{};
+        // A rejected observation also counts. A later full evaluation must
+        // not give this same miss another chance at frequency admission.
+        const bool cache_can_write =
+            cache_eligible && enable_cache_write &&
+            (ticket.config_epoch == 0 || ticket.admitted);
         if (!cache_can_write) {
             ComputeResult out = compute();
             if (out.validity) {
@@ -225,8 +231,7 @@ class ExprCacheHelper {
 
         // Keep cache hits and single-flight publications privately owned.
         // A normal miss only needs to materialize if it passes both gates.
-        ExprResCacheManager::AdmissionTicket ticket;
-        if (out.validity) {
+        if (out.validity && ticket.config_epoch == 0) {
             RunExprCacheBestEffort([&]() {
                 ticket = manager->ObserveMiss(
                     MakeKey(segment, snapshot, expr_signature),
@@ -293,8 +298,10 @@ class ExprCacheHelper {
         using Coordinator = ExprCacheFlightCoordinator;
         auto& coordinator = manager.Flights();
         CheckFlightCancellation(options);
-        ExprResCacheManager::AdmissionTicket ticket;
-        if (enable_cache_write) {
+        auto ticket = enable_cache_write
+                          ? options.admission
+                          : ExprResCacheManager::AdmissionTicket{};
+        if (enable_cache_write && ticket.config_epoch == 0) {
             RunExprCacheBestEffort([&] {
                 ticket =
                     manager.ObserveMiss(key, active_count, SegmentType::Sealed);

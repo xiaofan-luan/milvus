@@ -318,6 +318,37 @@ TEST_P(ExprCacheFlightTest, RetiredGenerationBypass) {
     EXPECT_FALSE(flights.TryJoin(key));
 }
 
+TEST_P(ExprCacheFlightTest, RespectPriorAdmissionWhenFallingBackToFullResult) {
+    cache_config.admission_threshold = 2;
+    for (bool enabled : {false, true}) {
+        SCOPED_TRACE(enabled);
+        flight_config.enabled = enabled;
+        ASSERT_TRUE(flights.Configure(flight_config));
+        ASSERT_TRUE(manager.SetConfig(cache_config));
+        const auto key = Key().cache_key;
+        auto observe = [&] {
+            return manager.ObserveMiss(key, rows, SegmentType::Sealed, 0);
+        };
+
+        // Switching to a full result within the first evaluation must not
+        // count a second miss and meet the threshold on its own.
+        options.admission = observe();
+        ASSERT_NE(options.admission.config_epoch, 0);
+        ASSERT_FALSE(options.admission.admitted);
+        EXPECT_EQ(Compute(Full).result->count(), rows);
+        EXPECT_EQ(manager.GetEntryCount(), 0);
+
+        // A later evaluation qualifies, but a reset invalidates its ticket.
+        // Finishing that evaluation must not seed the new epoch either.
+        options.admission = observe();
+        ASSERT_TRUE(options.admission.admitted);
+        manager.Clear();
+        EXPECT_EQ(Compute(Full).result->count(), rows);
+        EXPECT_EQ(manager.GetEntryCount(), 0);
+        EXPECT_FALSE(observe().admitted);
+    }
+}
+
 TEST_P(ExprCacheFlightTest, SevenMissesComputeOnceAndReturnPrivateResults) {
     // Two logical misses must meet frequency admission even though only one
     // compute/Put takes place.
